@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 - Prompts of different lengths in one batch, in both frameworks: `left_pad(prompts)` and
   `generate(..., pad=pad)`; padding tokens are masked, and each row gives the tokens of
   its prompt generated alone.
+- `scripts/mlx_quantization.py`: weight size, bits per byte, logit change and speed of a
+  trained MLX model in float16 and with 8- and 4-bit quantisation (`nn.quantize`).
 
 ### Changed
 
