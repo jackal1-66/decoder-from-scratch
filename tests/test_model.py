@@ -38,7 +38,7 @@ def test_attention_matches_pytorch_reference(config: Config) -> None:
     # fused scaled_dot_product_attention with is_causal=True.
     torch.manual_seed(1)
     mha = Config(**{**config.__dict__, "n_kv_heads": config.n_heads})
-    block = Decoder(mha).blocks[0]
+    block = Decoder(mha, use_fast_kernels=False).blocks[0]
     assert isinstance(block, Block)
     attn = block.attn
     x = torch.randn(2, 9, mha.d_model)
@@ -50,6 +50,26 @@ def test_attention_matches_pytorch_reference(config: Config) -> None:
     v = attn.wv(x).view(B, T, H, D).transpose(1, 2)
     ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
     torch.testing.assert_close(ours, attn.wo(ref.transpose(1, 2).reshape(B, T, H * D)))
+
+
+def test_fused_attention_matches_the_explicit_one(config: Config) -> None:
+    torch.manual_seed(0)
+    fused = Decoder(config).eval()
+    explicit = Decoder(config, use_fast_kernels=False).eval()
+    explicit.load_state_dict(fused.state_dict())
+    tokens = torch.randint(0, config.vocab_size, (2, 16))
+    torch.testing.assert_close(fused(tokens), explicit(tokens), atol=1e-5, rtol=1e-5)
+
+    def chunked(model: Decoder) -> torch.Tensor:
+        # Chunks of 3 after the first: T > 1 queries against S > T keys, where a
+        # top-left causal mask (is_causal=True) would be wrong.
+        cache = KVCache(config, batch=2, device=tokens.device, dtype=torch.float32)
+        return torch.cat(
+            [model(tokens[:, t : t + 3], start=t, cache=cache) for t in range(0, 16, 3)], dim=1
+        )
+
+    torch.testing.assert_close(chunked(fused), explicit(tokens), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(chunked(explicit), explicit(tokens), atol=1e-5, rtol=1e-5)
 
 
 def test_rope_scores_depend_only_on_relative_position() -> None:

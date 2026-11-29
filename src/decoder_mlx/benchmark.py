@@ -4,9 +4,9 @@
 
 Same configuration (``--config``, default ``Config()``) and random weights, float32:
 
-* forward: logits for a (batch, seq_len) batch, in PyTorch, in MLX, in MLX through
-  ``mx.compile``, and in MLX without the ``mx.fast`` RoPE and attention kernels
-  (``use_fast_kernels=False``);
+* forward: logits for a (batch, seq_len) batch, in PyTorch and in MLX, each also without
+  its fused attention kernels (``use_fast_kernels=False``), and in MLX through
+  ``mx.compile``;
 * generate: greedy decoding of ``new_tokens`` tokens from a one-token prompt, with and
   without the KV cache, in PyTorch and in MLX.
 
@@ -142,6 +142,9 @@ def run_benchmarks(
     explicit_model.load_weights(weights)
     explicit_model.eval()
     torch_model.to(device)
+    torch_explicit = TorchDecoder(config, use_fast_kernels=False).eval()
+    torch_explicit.load_state_dict(torch_model.state_dict())
+    torch_explicit.to(device)
     T = config.max_seq_len
     tokens = np.random.default_rng(0).integers(0, config.vocab_size, (batch, T))
     torch_tokens = torch.from_numpy(tokens).to(device)
@@ -150,15 +153,17 @@ def run_benchmarks(
     # the ones it was traced with.
     compiled = mx.compile(lambda x: mlx_model(x), inputs=mlx_model.state)
 
-    def torch_forward() -> None:
+    def torch_forward(model: TorchDecoder) -> None:
         with torch.no_grad():
-            torch_model(torch_tokens)
+            model(torch_tokens)
         synchronize(device)
 
     mlx_dev, torch_dev = mlx_backend(), str(device)
     results = [
         Result("forward", "pytorch", torch_dev, batch * T,
-               time_runs(torch_forward, warmup, repeats)),
+               time_runs(lambda: torch_forward(torch_model), warmup, repeats)),
+        Result("forward", "pytorch explicit kernels", torch_dev, batch * T,
+               time_runs(lambda: torch_forward(torch_explicit), warmup, repeats)),
         Result("forward", "mlx", mlx_dev, batch * T,
                time_runs(lambda: mx.eval(mlx_model(mlx_tokens)), warmup, repeats)),
         Result("forward", "mlx compiled", mlx_dev, batch * T,

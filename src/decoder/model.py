@@ -96,9 +96,10 @@ class KVCache:
 
 
 class Attention(nn.Module):
-    def __init__(self, config: Config, layer: int) -> None:
+    def __init__(self, config: Config, layer: int, use_fast_kernels: bool = True) -> None:
         super().__init__()
         self.layer = layer
+        self.use_fast_kernels = use_fast_kernels
         self.n_heads, self.n_kv_heads, self.head_dim = (
             config.n_heads, config.n_kv_heads, config.head_dim,
         )  # fmt: skip
@@ -129,17 +130,32 @@ class Attention(nn.Module):
         group = self.n_heads // self.n_kv_heads
         k = k.repeat_interleave(group, dim=1)  # (B, H, S, D)
         v = v.repeat_interleave(group, dim=1)
-
-        # Scaled dot product: dividing by sqrt(D) keeps the scores' variance ~1 for
-        # unit-variance q, k, so the softmax does not saturate as D grows.
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (B, H, T, S)
         # Query i sits at absolute position start + i and may see keys j <= start + i.
         query_pos = torch.arange(start, start + T, device=x.device)[:, None]
         key_pos = torch.arange(S, device=x.device)[None, :]
-        scores = scores.masked_fill(key_pos > query_pos, float("-inf"))
-        weights = F.softmax(scores.float(), dim=-1).type_as(q)
-        out = self.dropout(weights) @ v  # (B, H, T, D)
+        if self.use_fast_kernels:
+            out = self._fused_attention(q, k, v, key_pos <= query_pos)
+        else:
+            out = self._explicit_attention(q, k, v, key_pos <= query_pos)
         return self.wo(out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
+
+    def _fused_attention(self, q: Tensor, k: Tensor, v: Tensor, allowed: Tensor) -> Tensor:
+        # One kernel (flash or memory-efficient, when the device has one) that never
+        # stores the (T, S) score matrix. is_causal aligns the mask top-left, which is
+        # right only when queries and keys are the same positions (T == S, no cache).
+        dropout = self.dropout.p if self.training else 0.0
+        if q.shape[2] == k.shape[2]:
+            return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout, is_causal=True)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, dropout_p=dropout)
+
+    def _explicit_attention(self, q: Tensor, k: Tensor, v: Tensor, allowed: Tensor) -> Tensor:
+        # Scaled dot product: dividing by sqrt(D) keeps the scores' variance ~1 for
+        # unit-variance q, k, so the softmax does not saturate as D grows.
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (B, H, T, S)
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        weights = F.softmax(scores.float(), dim=-1).type_as(q)
+        out: Tensor = self.dropout(weights) @ v  # (B, H, T, D)
+        return out
 
 
 class SwiGLU(nn.Module):
@@ -155,10 +171,10 @@ class SwiGLU(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, config: Config, layer: int) -> None:
+    def __init__(self, config: Config, layer: int, use_fast_kernels: bool = True) -> None:
         super().__init__()
         self.attn_norm = RMSNorm(config.d_model, config.norm_eps)
-        self.attn = Attention(config, layer)
+        self.attn = Attention(config, layer, use_fast_kernels)
         self.ff_norm = RMSNorm(config.d_model, config.norm_eps)
         self.ff = SwiGLU(config)
 
@@ -170,11 +186,16 @@ class Block(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, config: Config) -> None:
+    """The model. ``use_fast_kernels`` selects ``F.scaled_dot_product_attention`` (the
+    default) or the attention written out above; both compute the same function."""
+
+    def __init__(self, config: Config, use_fast_kernels: bool = True) -> None:
         super().__init__()
         self.config = config
         self.embed = nn.Embedding(config.vocab_size, config.d_model)
-        self.blocks = nn.ModuleList(Block(config, i) for i in range(config.n_layers))
+        self.blocks = nn.ModuleList(
+            Block(config, i, use_fast_kernels) for i in range(config.n_layers)
+        )
         self.norm = RMSNorm(config.d_model, config.norm_eps)
         self.head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         # Weight tying: the output layer scores tokens with the same vectors that embed
