@@ -20,6 +20,7 @@ def test_benchmark_writes_json_and_markdown(tmp_path: Path, config: Config) -> N
         ("forward", "pytorch"), ("forward", "mlx"), ("forward", "mlx compiled"),
         ("forward", "mlx explicit kernels"), ("forward", "pytorch explicit kernels"),
         ("generate, cache", "pytorch"), ("generate, cache", "mlx"),
+        ("generate, cache, compiled", "pytorch"), ("generate, cache, compiled", "mlx"),
         ("generate, no cache", "pytorch"), ("generate, no cache", "mlx"),
     }  # fmt: skip
     for r in report["results"]:
@@ -28,4 +29,4 @@ def test_benchmark_writes_json_and_markdown(tmp_path: Path, config: Config) -> N
     assert {"torch", "mlx", "mlx_backend", "cpu"} <= report["environment"].keys()
     table = (tmp_path / "b.md").read_text()
     assert "on cpu; MLX" in table  # no device name on CPU, no stray space
-    assert table.count("\n| ") == 10  # header + 9 rows
+    assert table.count("\n| ") == 12  # header + 11 rows

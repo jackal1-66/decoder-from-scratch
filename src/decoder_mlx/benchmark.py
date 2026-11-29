@@ -8,10 +8,11 @@ Same configuration (``--config``, default ``Config()``) and random weights, floa
   its fused attention kernels (``use_fast_kernels=False``), and in MLX through
   ``mx.compile``;
 * generate: greedy decoding of ``new_tokens`` tokens from a one-token prompt, with and
-  without the KV cache, in PyTorch and in MLX.
+  without the KV cache, and with the cache and the decoding step compiled
+  (``torch.compile``, ``mx.compile``), in PyTorch and in MLX.
 
-Generation is not compiled: every decoding step has a new key length, and a new input
-shape makes ``mx.compile`` trace and compile again.
+Compiled decoding keeps the cache at a fixed shape, so one compiled step serves every
+position; the warm-up runs include the compilation.
 
 Each case runs ``warmup`` times untimed, then ``repeats`` times timed; the device is
 synchronised inside the timed region (``mx.eval``; ``torch.cuda/mps.synchronize``), since
@@ -174,16 +175,19 @@ def run_benchmarks(
 
     torch_prompt = torch.full((batch, 1), ord("\n"), dtype=torch.long, device=device)
     mlx_prompt = mx.full((batch, 1), ord("\n"), dtype=mx.int32)
-    for use_cache in (True, False):
-        case = "generate, cache" if use_cache else "generate, no cache"
+    cases = {"generate, cache": (True, False), "generate, cache, compiled": (True, True),
+             "generate, no cache": (False, False)}  # fmt: skip
+    for case, (use_cache, compile_step) in cases.items():
 
-        def torch_run(use_cache: bool = use_cache) -> None:
-            torch_generate(torch_model, torch_prompt, new_tokens, 0.0, use_cache=use_cache)
+        def torch_run(use_cache: bool = use_cache, compiled: bool = compile_step) -> None:
+            torch_generate(torch_model, torch_prompt, new_tokens, 0.0, use_cache=use_cache,
+                           compiled=compiled)  # fmt: skip
             synchronize(device)
 
-        def mlx_run(use_cache: bool = use_cache) -> None:
+        def mlx_run(use_cache: bool = use_cache, compiled: bool = compile_step) -> None:
             # generate evaluates every step and returns evaluated tokens.
-            generate(mlx_model, mlx_prompt, new_tokens, 0.0, use_cache=use_cache)
+            generate(mlx_model, mlx_prompt, new_tokens, 0.0, use_cache=use_cache,
+                     compiled=compiled)  # fmt: skip
 
         results.append(Result(case, "pytorch", torch_dev, batch * new_tokens,
                               time_runs(torch_run, warmup, repeats)))  # fmt: skip

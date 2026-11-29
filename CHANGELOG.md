@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- PyTorch model: fused attention through `F.scaled_dot_product_attention`, selected by
+  `Decoder(config, use_fast_kernels=True)` (the default) as in the MLX model.
+- Compiled decoding in both frameworks: `generate(..., compiled=True)` runs the decoding
+  step through `torch.compile` or `mx.compile`. `KVCache(..., fixed_shape=True)` keeps the
+  cache at `max_seq_len` positions, and the model accepts the position as a tensor or
+  array, so one compiled step serves every position.
+- `decoder-benchmark` times PyTorch without the fused attention and compiled generation
+  in both frameworks.
+
+### Changed
+
+- The attention mask is built once per forward pass in `Decoder` and passed to every
+  layer.
+
+### Fixed
+
+- PyTorch model called with `start > 0` and no cache: the mask assumed the keys started
+  at position 0, so queries could see later positions.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added

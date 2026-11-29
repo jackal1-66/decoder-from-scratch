@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from decoder.model import Config, Decoder
@@ -52,3 +53,15 @@ def test_cached_and_uncached_generation_agree(model: Decoder, config: Config) ->
     without = generate(model, prompt, max_new_tokens=20, temperature=0.0, use_cache=False)
     assert torch.equal(with_cache, without)
     assert torch.equal(with_cache[:, :5], prompt)
+
+
+def test_compiled_generation_gives_the_eager_tokens(model: Decoder, config: Config) -> None:
+    prompt = torch.randint(0, config.vocab_size, (2, 5))
+    eager = generate(model, prompt, max_new_tokens=20, temperature=0.0)
+    assert torch.equal(generate(model, prompt, 20, temperature=0.0, compiled=True), eager)
+
+
+def test_compiled_generation_needs_the_cache(model: Decoder, config: Config) -> None:
+    prompt = torch.randint(0, config.vocab_size, (2, 5))
+    with pytest.raises(ValueError, match="use_cache"):
+        generate(model, prompt, 4, temperature=0.0, use_cache=False, compiled=True)

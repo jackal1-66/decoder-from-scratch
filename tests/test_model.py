@@ -33,6 +33,38 @@ def test_incremental_decoding_with_cache_matches_full_forward(
     torch.testing.assert_close(torch.cat([prefill, *steps], dim=1), full, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("use_fast_kernels", [True, False])
+@pytest.mark.parametrize("tensor_start", [False, True])
+def test_fixed_shape_cache_matches_full_forward(
+    config: Config, use_fast_kernels: bool, tensor_start: bool
+) -> None:
+    torch.manual_seed(0)
+    model = Decoder(config, use_fast_kernels).eval()
+    tokens = torch.randint(0, config.vocab_size, (2, 16))
+    cache = KVCache(config, batch=2, device=tokens.device, dtype=torch.float32, fixed_shape=True)
+    chunks = [model(tokens[:, :5], start=0, cache=cache)]
+    for t in range(5, 16, 2):
+        start = torch.tensor(t) if tensor_start else t
+        chunks.append(model(tokens[:, t : t + 2], start=start, cache=cache))
+    assert cache.k[0].shape[2] == config.max_seq_len
+    torch.testing.assert_close(torch.cat(chunks, dim=1), model(tokens), atol=1e-5, rtol=1e-5)
+
+
+def test_tensor_start_needs_a_fixed_shape_cache(model: Decoder, config: Config) -> None:
+    tokens = torch.randint(0, config.vocab_size, (2, 1))
+    growing = KVCache(config, batch=2, device=tokens.device, dtype=torch.float32)
+    for cache in (None, growing):
+        with pytest.raises(ValueError, match="fixed_shape"):
+            model(tokens, start=torch.tensor(3), cache=cache)
+
+
+def test_start_without_cache_only_shifts_positions(model: Decoder, config: Config) -> None:
+    # RoPE makes attention depend on relative positions only, so moving the whole
+    # sequence changes the logits by rounding at most; seeing future keys would not.
+    tokens = torch.randint(0, config.vocab_size, (2, 10))
+    torch.testing.assert_close(model(tokens, start=7), model(tokens), atol=1e-5, rtol=1e-5)
+
+
 def test_attention_matches_pytorch_reference(config: Config) -> None:
     # With K = H (plain multi-head attention) our masked softmax must equal PyTorch's
     # fused scaled_dot_product_attention with is_causal=True.
@@ -43,7 +75,7 @@ def test_attention_matches_pytorch_reference(config: Config) -> None:
     attn = block.attn
     x = torch.randn(2, 9, mha.d_model)
     cos, sin = rope_tables(mha.head_dim, mha.max_seq_len, mha.rope_base)
-    ours = attn(x, cos, sin, start=0, cache=None)
+    ours = attn(x, cos[:9], sin[:9], start=0, cache=None, mask=None)
     B, T, H, D = 2, 9, mha.n_heads, mha.head_dim
     q = apply_rope(attn.wq(x).view(B, T, H, D).transpose(1, 2), cos[:T], sin[:T])
     k = apply_rope(attn.wk(x).view(B, T, H, D).transpose(1, 2), cos[:T], sin[:T])

@@ -119,3 +119,21 @@ def test_generate_rejects_bad_arguments(
 def test_generate_rejects_bad_prompts(mlx_model: Decoder, prompt: mx.array) -> None:
     with pytest.raises(ValueError, match="prompt"):
         generate(mlx_model, prompt, 4, temperature=0.0)
+
+
+def test_compiled_generation_gives_the_eager_tokens(mlx_model: Decoder, config: Config) -> None:
+    prompt = mx.random.randint(0, config.vocab_size, (2, 5), key=mx.random.key(1))
+    eager = generate(mlx_model, prompt, 20, temperature=0.0)
+    compiled = generate(mlx_model, prompt, 20, temperature=0.0, compiled=True)
+    assert mx.array_equal(compiled, eager).item()
+    key = mx.random.key(3)  # sampling: the same key gives the same tokens
+    assert mx.array_equal(
+        generate(mlx_model, prompt, 20, top_k=10, key=key, compiled=True),
+        generate(mlx_model, prompt, 20, top_k=10, key=key),
+    ).item()
+
+
+def test_compiled_generation_needs_the_cache(mlx_model: Decoder) -> None:
+    prompt = mx.zeros((1, 5), dtype=mx.int32)
+    with pytest.raises(ValueError, match="use_cache"):
+        generate(mlx_model, prompt, 4, temperature=0.0, use_cache=False, compiled=True)

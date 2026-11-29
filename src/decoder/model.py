@@ -80,19 +80,41 @@ class KVCache:
     recomputes keys and values for the whole prefix: O(S^2) work per token. With it, a
     step computes them for the new token only and attends to the stored ones: O(S).
     Memory: 2 (k and v) x layers x K heads x D x S per sequence, which is why GQA helps.
+
+    With ``fixed_shape``, ``update`` returns the whole ``max_seq_len`` buffer instead of
+    the positions written so far. Every decoding step then has the same shapes, which
+    compiled decoding needs; the causal mask hides the positions not yet written.
     """
 
-    def __init__(self, config: Config, batch: int, device: torch.device, dtype: torch.dtype):
+    def __init__(
+        self,
+        config: Config,
+        batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        fixed_shape: bool = False,
+    ) -> None:
         shape = (batch, config.n_kv_heads, config.max_seq_len, config.head_dim)
         self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(config.n_layers)]
         self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(config.n_layers)]
+        self.fixed_shape = fixed_shape
 
-    def update(self, layer: int, start: int, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor]:
-        """Store k, v (B, K, T, D) at positions start..start+T; return all S = start+T."""
-        end = start + k.shape[2]
-        self.k[layer][:, :, start:end] = k
-        self.v[layer][:, :, start:end] = v
-        return self.k[layer][:, :, :end], self.v[layer][:, :, :end]
+    def update(
+        self, layer: int, start: int | Tensor, k: Tensor, v: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Store k, v (B, K, T, D) at positions start..start+T; return the keys and values
+        of positions 0..start+T, or of all ``max_seq_len`` positions if fixed_shape.
+
+        ``start`` may be a 0-d tensor only with fixed_shape (compiled decoding).
+        """
+        T = k.shape[2]
+        positions = start + torch.arange(T, device=k.device)
+        self.k[layer].index_copy_(2, positions, k)
+        self.v[layer].index_copy_(2, positions, v)
+        if self.fixed_shape:
+            return self.k[layer], self.v[layer]
+        assert isinstance(start, int), "a tensor start needs a fixed_shape cache"
+        return self.k[layer][:, :, : start + T], self.v[layer][:, :, : start + T]
 
 
 class Attention(nn.Module):
@@ -110,49 +132,53 @@ class Attention(nn.Module):
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(
-        self, x: Tensor, cos: Tensor, sin: Tensor, start: int, cache: KVCache | None
+        self,
+        x: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        start: int | Tensor,
+        cache: KVCache | None,
+        mask: Tensor | None,
     ) -> Tensor:
+        """``cos``, ``sin``: rotation tables (T, D) of the T positions start..start+T.
+        ``mask``: True where a query may see a key, (T, S) or (B, 1, T, S); None for the
+        plain causal mask of the T queries over themselves."""
         B, T, _ = x.shape
         q = self.wq(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, T, D)
         k = self.wk(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)  # (B, K, T, D)
         v = self.wv(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        positions = slice(start, start + T)
-        q, k = (
-            apply_rope(q, cos[positions], sin[positions]),
-            apply_rope(k, cos[positions], sin[positions]),
-        )
+        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if cache is not None:
             k, v = cache.update(self.layer, start, k, v)  # now (B, K, S, D)
-        S = k.shape[2]
 
         # GQA: each group of H/K query heads reads the same key/value head.
         group = self.n_heads // self.n_kv_heads
         k = k.repeat_interleave(group, dim=1)  # (B, H, S, D)
         v = v.repeat_interleave(group, dim=1)
-        # Query i sits at absolute position start + i and may see keys j <= start + i.
-        query_pos = torch.arange(start, start + T, device=x.device)[:, None]
-        key_pos = torch.arange(S, device=x.device)[None, :]
         if self.use_fast_kernels:
-            out = self._fused_attention(q, k, v, key_pos <= query_pos)
+            out = self._fused_attention(q, k, v, mask)
         else:
-            out = self._explicit_attention(q, k, v, key_pos <= query_pos)
+            out = self._explicit_attention(q, k, v, mask)
         return self.wo(out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim))
 
-    def _fused_attention(self, q: Tensor, k: Tensor, v: Tensor, allowed: Tensor) -> Tensor:
+    def _fused_attention(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None) -> Tensor:
         # One kernel (flash or memory-efficient, when the device has one) that never
         # stores the (T, S) score matrix. is_causal aligns the mask top-left, which is
-        # right only when queries and keys are the same positions (T == S, no cache).
+        # right only when queries and keys are the same positions: mask None.
         dropout = self.dropout.p if self.training else 0.0
-        if q.shape[2] == k.shape[2]:
+        if mask is None:
             return F.scaled_dot_product_attention(q, k, v, dropout_p=dropout, is_causal=True)
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, dropout_p=dropout)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=dropout)
 
-    def _explicit_attention(self, q: Tensor, k: Tensor, v: Tensor, allowed: Tensor) -> Tensor:
+    def _explicit_attention(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None) -> Tensor:
+        if mask is None:
+            T = q.shape[2]
+            mask = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
         # Scaled dot product: dividing by sqrt(D) keeps the scores' variance ~1 for
         # unit-variance q, k, so the softmax does not saturate as D grows.
         scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (B, H, T, S)
-        scores = scores.masked_fill(~allowed, float("-inf"))
+        scores = scores.masked_fill(~mask, float("-inf"))
         weights = F.softmax(scores.float(), dim=-1).type_as(q)
         out: Tensor = self.dropout(weights) @ v  # (B, H, T, D)
         return out
@@ -179,9 +205,15 @@ class Block(nn.Module):
         self.ff = SwiGLU(config)
 
     def forward(
-        self, x: Tensor, cos: Tensor, sin: Tensor, start: int, cache: KVCache | None
+        self,
+        x: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        start: int | Tensor,
+        cache: KVCache | None,
+        mask: Tensor | None,
     ) -> Tensor:
-        x = x + self.attn(self.attn_norm(x), cos, sin, start, cache)
+        x = x + self.attn(self.attn_norm(x), cos, sin, start, cache, mask)
         return x + self.ff(self.ff_norm(x))
 
 
@@ -217,14 +249,47 @@ class Decoder(nn.Module):
         if isinstance(module, nn.Linear | nn.Embedding):
             nn.init.normal_(module.weight, std=0.02)
 
-    def forward(self, tokens: Tensor, start: int = 0, cache: KVCache | None = None) -> Tensor:
-        """Logits (B, T, V) for tokens (B, T) occupying positions start..start+T."""
-        if start + tokens.shape[1] > self.config.max_seq_len:
-            raise ValueError("sequence longer than max_seq_len")
+    def forward(
+        self, tokens: Tensor, start: int | Tensor = 0, cache: KVCache | None = None
+    ) -> Tensor:
+        """Logits (B, T, V) for tokens (B, T) occupying positions start..start+T.
+
+        ``start`` may be a 0-d integer tensor when ``cache`` has a fixed shape: then one
+        compiled decoding step serves every position. It is not range-checked, since
+        that would read it back from the device.
+        """
+        T = tokens.shape[1]
+        if isinstance(start, int):
+            if start < 0 or start + T > self.config.max_seq_len:
+                raise ValueError(
+                    f"positions {start}..{start + T} outside 0..{self.config.max_seq_len}"
+                )
+        elif cache is None or not cache.fixed_shape:
+            raise ValueError("a tensor start needs a KVCache with fixed_shape=True")
+        positions = start + torch.arange(T, device=tokens.device)
+        mask = self._attention_mask(start, positions, cache)
+        cos, sin = self.get_buffer("cos")[positions], self.get_buffer("sin")[positions]
         x = self.embed(tokens)
         for block in self.blocks:
-            x = block(x, self.cos, self.sin, start, cache)
+            x = block(x, cos, sin, start, cache, mask)
         return self.head(self.norm(x))
+
+    def _attention_mask(
+        self, start: int | Tensor, positions: Tensor, cache: KVCache | None
+    ) -> Tensor | None:
+        """(T, S), True where query i may see key j; None for the plain causal mask of the
+        queries over themselves (no cache, or a cache filled from position 0)."""
+        if cache is None or (not cache.fixed_shape and isinstance(start, int) and start == 0):
+            return None
+        # The cache holds positions 0..S: all of them with a fixed shape (those not yet
+        # written are later than every query and masked like the future).
+        if cache.fixed_shape:
+            S = self.config.max_seq_len
+        else:
+            assert isinstance(start, int)  # checked in forward
+            S = start + positions.shape[0]
+        key_pos = torch.arange(S, device=positions.device)
+        return key_pos[None, :] <= positions[:, None]
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
