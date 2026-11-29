@@ -246,7 +246,11 @@ class Decoder(nn.Module):
                 proj.weight = std * mx.random.normal(proj.weight.shape)
 
     def __call__(
-        self, tokens: mx.array, start: int | mx.array = 0, cache: KVCache | None = None
+        self,
+        tokens: mx.array,
+        start: int | mx.array = 0,
+        cache: KVCache | None = None,
+        pad: mx.array | None = None,
     ) -> mx.array:
         """Logits (B, T, V) for integer tokens (B, T) occupying positions start..start+T.
 
@@ -254,7 +258,8 @@ class Decoder(nn.Module):
         evaluation on every call (``decoder_mlx.sampling.generate`` checks its prompt).
         ``start`` may be a 0-d integer array when ``cache`` has a fixed shape: then one
         ``mx.compile``-d decoding step serves every position. It is not range-checked
-        either, for the same reason.
+        either, for the same reason. ``pad`` (B,): row b starts with pad[b] padding tokens,
+        which no position attends to (see ``decoder.model.Decoder.forward``).
         """
         if tokens.ndim != 2 or not mx.issubdtype(tokens.dtype, mx.integer):
             raise ValueError(
@@ -274,7 +279,9 @@ class Decoder(nn.Module):
         if cache is not None and cache.batch != tokens.shape[0]:
             raise ValueError(f"cache batch {cache.batch} != tokens batch {tokens.shape[0]}")
         positions = start + mx.arange(T)
-        mask = self._attention_mask(positions, cache)
+        if pad is not None and pad.shape != (tokens.shape[0],):
+            raise ValueError(f"pad must have shape ({tokens.shape[0]},), got {pad.shape}")
+        mask = self._attention_mask(start, positions, cache, pad)
         cos, sin = self._cos[positions], self._sin[positions]
         x = self.embed(tokens)
         for block in self.blocks:
@@ -282,14 +289,34 @@ class Decoder(nn.Module):
         logits: mx.array = self.embed.as_linear(self.norm(x))
         return logits
 
-    def _attention_mask(self, positions: mx.array, cache: KVCache | None) -> mx.array | None:
-        """(T, S), True where query i may see key j; None for the causal mask aligned
-        bottom-right (no cache, or a cache that grows with the positions written)."""
-        if cache is None or not cache.fixed_shape:
-            return None
-        # All max_seq_len positions: those not yet written are later than every query
-        # and masked like the future.
-        return mx.arange(self.config.max_seq_len)[None, :] <= positions[:, None]
+    def _attention_mask(
+        self,
+        start: int | mx.array,
+        positions: mx.array,
+        cache: KVCache | None,
+        pad: mx.array | None,
+    ) -> mx.array | None:
+        """True where query i may see key j: (T, S), or (B, 1, T, S) with padding; None for
+        the causal mask aligned bottom-right (no cache, or a cache that grows)."""
+        if cache is None:
+            key_pos = positions
+        elif cache.fixed_shape:
+            # All positions: those not yet written are later than every query and
+            # masked like the future.
+            key_pos = mx.arange(self.config.max_seq_len)
+        else:
+            assert isinstance(start, int)  # checked in __call__
+            key_pos = mx.arange(start + positions.shape[0])
+        if pad is None:
+            if cache is None or not cache.fixed_shape:
+                return None
+            return key_pos[None, :] <= positions[:, None]
+        allowed = key_pos[None, :] <= positions[:, None]  # (T, S)
+        # Padding keys are hidden; every query still sees itself, so that a padding query
+        # has at least one key (an all-masked row would give NaN, which spreads).
+        not_padding = key_pos[None, None, :] >= pad[:, None, None]  # (B, 1, S)
+        itself = key_pos[None, :] == positions[:, None]  # (T, S)
+        return ((allowed & not_padding) | itself)[:, None]  # (B, 1, T, S)
 
     def num_parameters(self) -> int:
         return sum(p.size for p in flat_parameters(self.parameters()).values())

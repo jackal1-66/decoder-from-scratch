@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from decoder.model import Config, Decoder
-from decoder.sampling import filter_logits, generate, sample_next
+from decoder.sampling import filter_logits, generate, left_pad, sample_next
 
 
 def test_greedy_is_argmax() -> None:
@@ -65,3 +65,33 @@ def test_compiled_generation_needs_the_cache(model: Decoder, config: Config) -> 
     prompt = torch.randint(0, config.vocab_size, (2, 5))
     with pytest.raises(ValueError, match="use_cache"):
         generate(model, prompt, 4, temperature=0.0, use_cache=False, compiled=True)
+
+
+PROMPTS = [[5, 1, 9], [2, 8, 3, 3, 7, 1, 4], [6], [0, 4, 4, 2, 9]]
+
+
+@pytest.mark.parametrize("use_fast_kernels", [True, False])
+@pytest.mark.parametrize(("use_cache", "compiled"), [(True, False), (False, False), (True, True)])
+def test_left_padded_batch_generates_each_prompt_as_alone(
+    config: Config, use_fast_kernels: bool, use_cache: bool, compiled: bool
+) -> None:
+    torch.manual_seed(0)
+    model = Decoder(config, use_fast_kernels).eval()
+    tokens, pad = left_pad(PROMPTS)
+    logits = model(tokens, pad=pad)
+    assert torch.isfinite(logits).all()  # padding queries see themselves: no empty rows
+    alone = torch.stack([model(torch.tensor([p]))[0, -1] for p in PROMPTS])
+    torch.testing.assert_close(logits[:, -1], alone, atol=1e-5, rtol=1e-5)
+    out = generate(model, tokens, 12, 0.0, use_cache=use_cache, compiled=compiled, pad=pad)
+    for row, prompt, n in zip(out, PROMPTS, pad.tolist(), strict=True):
+        assert row[n:].tolist() == generate(model, torch.tensor([prompt]), 12, 0.0)[0].tolist()
+
+
+def test_padding_is_validated(model: Decoder) -> None:
+    with pytest.raises(ValueError, match="empty"):
+        left_pad([[1, 2], []])
+    tokens, pad = left_pad(PROMPTS)
+    with pytest.raises(ValueError, match="pad"):
+        model(tokens, pad=pad[:2])
+    with pytest.raises(ValueError, match="pad"):
+        generate(model, tokens, 2, 0.0, pad=torch.full_like(pad, tokens.shape[1]))

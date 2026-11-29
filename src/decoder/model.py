@@ -250,9 +250,18 @@ class Decoder(nn.Module):
             nn.init.normal_(module.weight, std=0.02)
 
     def forward(
-        self, tokens: Tensor, start: int | Tensor = 0, cache: KVCache | None = None
+        self,
+        tokens: Tensor,
+        start: int | Tensor = 0,
+        cache: KVCache | None = None,
+        pad: Tensor | None = None,
     ) -> Tensor:
         """Logits (B, T, V) for tokens (B, T) occupying positions start..start+T.
+
+        ``pad`` (B,): row b starts with pad[b] padding tokens (prompts of different
+        lengths, left-padded); no position attends to them. Each row's real tokens keep
+        their relative positions, and RoPE depends on nothing else, so a padded row gives
+        the logits of the unpadded sequence up to rounding.
 
         ``start`` may be a 0-d integer tensor when ``cache`` has a fixed shape: then one
         compiled decoding step serves every position. It is not range-checked, since
@@ -267,7 +276,9 @@ class Decoder(nn.Module):
         elif cache is None or not cache.fixed_shape:
             raise ValueError("a tensor start needs a KVCache with fixed_shape=True")
         positions = start + torch.arange(T, device=tokens.device)
-        mask = self._attention_mask(start, positions, cache)
+        if pad is not None and pad.shape != (tokens.shape[0],):
+            raise ValueError(f"pad must have shape ({tokens.shape[0]},), got {tuple(pad.shape)}")
+        mask = self._attention_mask(start, positions, cache, pad)
         cos, sin = self.get_buffer("cos")[positions], self.get_buffer("sin")[positions]
         x = self.embed(tokens)
         for block in self.blocks:
@@ -275,21 +286,32 @@ class Decoder(nn.Module):
         return self.head(self.norm(x))
 
     def _attention_mask(
-        self, start: int | Tensor, positions: Tensor, cache: KVCache | None
+        self, start: int | Tensor, positions: Tensor, cache: KVCache | None, pad: Tensor | None
     ) -> Tensor | None:
-        """(T, S), True where query i may see key j; None for the plain causal mask of the
-        queries over themselves (no cache, or a cache filled from position 0)."""
-        if cache is None or (not cache.fixed_shape and isinstance(start, int) and start == 0):
+        """True where query i may see key j: (T, S), or (B, 1, T, S) with padding; None for
+        the plain causal mask of the queries over themselves."""
+        from_zero = cache is None or (
+            not cache.fixed_shape and isinstance(start, int) and start == 0
+        )
+        if pad is None and from_zero:
             return None
-        # The cache holds positions 0..S: all of them with a fixed shape (those not yet
-        # written are later than every query and masked like the future).
-        if cache.fixed_shape:
-            S = self.config.max_seq_len
+        if cache is None:
+            key_pos = positions
+        elif cache.fixed_shape:
+            # All positions: those not yet written are later than every query and
+            # masked like the future.
+            key_pos = torch.arange(self.config.max_seq_len, device=positions.device)
         else:
             assert isinstance(start, int)  # checked in forward
-            S = start + positions.shape[0]
-        key_pos = torch.arange(S, device=positions.device)
-        return key_pos[None, :] <= positions[:, None]
+            key_pos = torch.arange(start + positions.shape[0], device=positions.device)
+        allowed = key_pos[None, :] <= positions[:, None]  # (T, S)
+        if pad is None:
+            return allowed
+        # Padding keys are hidden; every query still sees itself, so that a padding query
+        # has at least one key (an all-masked row would give NaN, which spreads).
+        not_padding = key_pos[None, None, :] >= pad[:, None, None]  # (B, 1, S)
+        itself = key_pos[None, :] == positions[:, None]  # (T, S)
+        return ((allowed & not_padding) | itself)[:, None]  # (B, 1, T, S)
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())

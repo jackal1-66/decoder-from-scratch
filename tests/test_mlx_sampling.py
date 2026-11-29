@@ -6,7 +6,7 @@ import pytest
 
 from decoder.config import Config
 from decoder_mlx.model import Decoder
-from decoder_mlx.sampling import filter_logits, generate, sample_next
+from decoder_mlx.sampling import filter_logits, generate, left_pad, sample_next
 
 
 def kept(
@@ -137,3 +137,35 @@ def test_compiled_generation_needs_the_cache(mlx_model: Decoder) -> None:
     prompt = mx.zeros((1, 5), dtype=mx.int32)
     with pytest.raises(ValueError, match="use_cache"):
         generate(mlx_model, prompt, 4, temperature=0.0, use_cache=False, compiled=True)
+
+
+PROMPTS = [[5, 1, 9], [2, 8, 3, 3, 7, 1, 4], [6], [0, 4, 4, 2, 9]]
+
+
+@pytest.mark.parametrize("use_fast_kernels", [True, False])
+@pytest.mark.parametrize(("use_cache", "compiled"), [(True, False), (False, False), (True, True)])
+def test_left_padded_batch_generates_each_prompt_as_alone(
+    config: Config, use_fast_kernels: bool, use_cache: bool, compiled: bool
+) -> None:
+    mx.random.seed(0)
+    model = Decoder(config, use_fast_kernels)
+    model.eval()
+    tokens, pad = left_pad(PROMPTS)
+    logits = model(tokens, pad=pad)
+    assert mx.all(mx.isfinite(logits)).item()  # padding queries see themselves: no empty rows
+    alone = mx.stack([model(mx.array([p], dtype=mx.int32))[0, -1] for p in PROMPTS])
+    assert mx.allclose(logits[:, -1], alone, atol=1e-5).item()
+    out = generate(model, tokens, 12, 0.0, use_cache=use_cache, compiled=compiled, pad=pad)
+    for row, prompt, n in zip(np.array(out), PROMPTS, np.array(pad), strict=True):
+        expected = generate(model, mx.array([prompt], dtype=mx.int32), 12, 0.0)
+        assert np.array_equal(row[n:], np.array(expected)[0])
+
+
+def test_padding_is_validated(mlx_model: Decoder) -> None:
+    with pytest.raises(ValueError, match="empty"):
+        left_pad([[1, 2], []])
+    tokens, pad = left_pad(PROMPTS)
+    with pytest.raises(ValueError, match="pad"):
+        mlx_model(tokens, pad=pad[:2])
+    with pytest.raises(ValueError, match="pad"):
+        generate(mlx_model, tokens, 2, 0.0, pad=mx.full(pad.shape, tokens.shape[1]))

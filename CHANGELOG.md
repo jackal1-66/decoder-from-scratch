@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   array, so one compiled step serves every position.
 - `decoder-benchmark` times PyTorch without the fused attention and compiled generation
   in both frameworks.
+- Prompts of different lengths in one batch, in both frameworks: `left_pad(prompts)` and
+  `generate(..., pad=pad)`; padding tokens are masked, and each row gives the tokens of
+  its prompt generated alone.
 
 ### Changed
 

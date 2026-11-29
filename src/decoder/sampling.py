@@ -15,6 +15,8 @@ The model outputs logits z; probabilities are softmax(z / τ).
 Filters are applied in that order: temperature, top-k, top-p, then renormalise and draw.
 """
 
+from collections.abc import Sequence
+
 import torch
 from torch import Tensor
 
@@ -51,8 +53,21 @@ def sample_next(
     return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
 
-def _decode_step(model: Decoder, token: Tensor, position: int | Tensor, cache: KVCache) -> Tensor:
-    return model(token, start=position, cache=cache)[:, -1]
+def left_pad(prompts: Sequence[Sequence[int]], pad_token: int = 0) -> tuple[Tensor, Tensor]:
+    """Prompts of different lengths as one batch: (B, max length) tokens, each row
+    left-padded with ``pad_token``, and the number of padding tokens per row (B,)."""
+    if not prompts or any(len(p) == 0 for p in prompts):
+        raise ValueError("need at least one prompt, and no empty prompt")
+    width = max(len(p) for p in prompts)
+    pad = torch.tensor([width - len(p) for p in prompts])
+    tokens = torch.tensor([[pad_token] * (width - len(p)) + list(p) for p in prompts])
+    return tokens, pad
+
+
+def _decode_step(
+    model: Decoder, token: Tensor, position: int | Tensor, cache: KVCache, pad: Tensor | None
+) -> Tensor:
+    return model(token, start=position, cache=cache, pad=pad)[:, -1]
 
 
 # Compiled on first use. A module-level function, so that later generate calls reuse the
@@ -71,6 +86,7 @@ def generate(
     use_cache: bool = True,
     generator: torch.Generator | None = None,
     compiled: bool = False,
+    pad: Tensor | None = None,
 ) -> Tensor:
     """Extend prompt (B, T0) by max_new_tokens tokens.
 
@@ -81,27 +97,36 @@ def generate(
     ``compiled`` runs the decoding step through ``torch.compile`` (the first call compiles,
     which takes seconds). It needs the cache, which then keeps a fixed shape and gets the
     position as a tensor, so that one compiled step serves every position.
+
+    ``pad`` (B,): the prompt rows are left-padded by that many tokens (see ``left_pad``);
+    the output rows keep the padding.
     """
     if prompt.shape[1] + max_new_tokens > model.config.max_seq_len:
         raise ValueError("prompt + new tokens exceed max_seq_len")
     if compiled and not use_cache:
         raise ValueError("compiled decoding needs use_cache=True")
+    if pad is not None:
+        pad = pad.to(prompt.device)
+        if pad.shape != (prompt.shape[0],) or not bool(
+            ((pad >= 0) & (pad < prompt.shape[1])).all()
+        ):
+            raise ValueError("pad must be (B,) with 0 <= pad < prompt length")
     model.eval()
     tokens = prompt
     if use_cache:
         dtype = model.embed.weight.dtype
         cache = KVCache(model.config, prompt.shape[0], prompt.device, dtype, fixed_shape=compiled)
         step = _compiled_decode_step if compiled else _decode_step
-        logits = model(prompt, start=0, cache=cache)[:, -1]
+        logits = model(prompt, start=0, cache=cache, pad=pad)[:, -1]
         for _ in range(max_new_tokens):
             nxt = sample_next(logits, temperature, top_k, top_p, generator)
             tokens = torch.cat([tokens, nxt[:, None]], dim=1)
             position = tokens.shape[1] - 1
             start = torch.tensor(position, device=prompt.device) if compiled else position
-            logits = step(model, nxt[:, None], start, cache)
+            logits = step(model, nxt[:, None], start, cache, pad)
     else:
         for _ in range(max_new_tokens):
-            logits = model(tokens)[:, -1]
+            logits = model(tokens, pad=pad)[:, -1]
             nxt = sample_next(logits, temperature, top_k, top_p, generator)
             tokens = torch.cat([tokens, nxt[:, None]], dim=1)
     return tokens
