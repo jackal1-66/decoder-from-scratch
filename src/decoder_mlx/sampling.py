@@ -136,7 +136,8 @@ def generate(
     # mx.eval every step keeps the lazy graph, and with it memory, from growing.
     tokens = prompt
     if use_cache:
-        cache = KVCache(config, prompt.shape[0], model.embed.weight.dtype, fixed_shape=compiled)
+        # The activations' dtype; the embedding's weight is packed uint32 once quantised.
+        cache = KVCache(config, prompt.shape[0], model.norm.weight.dtype, fixed_shape=compiled)
 
         def decode(token: mx.array, position: int | mx.array) -> mx.array:
             return model(token, start=position, cache=cache, pad=pad)[:, -1]

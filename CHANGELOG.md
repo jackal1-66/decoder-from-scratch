@@ -31,6 +31,8 @@ All notable changes to this project are documented here. The format follows
 
 - PyTorch model called with `start > 0` and no cache: the mask assumed the keys started
   at position 0, so queries could see later positions.
+- MLX `generate` with a quantised model: the KV cache took the embedding's dtype, which
+  quantisation turns into packed `uint32`, and cached generation produced garbage.
 
 ## [0.2.0] - 2026-11-23
 
