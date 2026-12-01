@@ -21,6 +21,8 @@ All notable changes to this project are documented here. The format follows
   its prompt generated alone.
 - `scripts/mlx_quantization.py`: weight size, bits per byte, logit change and speed of a
   trained MLX model in float16 and with 8- and 4-bit quantisation (`nn.quantize`).
+- `python -m decoder.train --deterministic`: deterministic CUDA kernels, so that two runs
+  with the same seed give the same weights bit for bit (about 7% slower on a V100).
 
 ### Changed
 
