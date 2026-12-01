@@ -21,7 +21,7 @@ to float32 precision, in inference and in training.
 | `src/decoder/lora.py` | `LoRALinear` (merge, unmerge) and `apply_lora` |
 | `src/decoder/train.py` | byte-level pretraining and fine-tuning (full or LoRA), fp16 on Volta |
 | `src/decoder_mlx/` | the same five modules in MLX, plus `checkpoint.py`, `convert.py` (`decoder-convert`) and `benchmark.py` (`decoder-benchmark`) |
-| `scripts/` | generation benchmark; LoRA vs full fine-tuning experiment; PyTorch/MLX equivalence and training comparison |
+| `scripts/` | generation benchmark; LoRA vs full fine-tuning experiment; PyTorch/MLX equivalence and training comparison; MLX quantisation |
 
 ## Installation
 
@@ -57,6 +57,11 @@ PyTorch training, as before (`--help` lists the options):
 python -m decoder.train pretrain --text data/shakespeare.txt --out runs/pretrain --steps 1000
 ```
 
+`--seed` fixes the initial weights and the batches. On a GPU that is not enough for the same
+weights twice, because some CUDA backward kernels add up their results in whatever order
+the threads finish; `--deterministic` selects deterministic kernels, at about 7% of the
+training time.
+
 Convert a checkpoint to MLX and back. Config, tensor names, shapes and dtypes are checked
 before anything is written; an error lists every problem and leaves no partial file:
 
@@ -84,6 +89,32 @@ tokens = generate(
 )
 print(bytes(tokens[0].tolist()).decode("utf-8", errors="replace"))
 ```
+
+Prompts of different lengths go in one batch, left-padded; the padding is masked and each
+row gives the tokens of its prompt generated alone. `compiled=True` compiles the decoding
+step (`torch.compile`, `mx.compile`; the first call compiles). `decoder_mlx.sampling` has
+the same `left_pad` and arguments:
+
+```python
+import torch
+
+from decoder.model import Config, Decoder
+from decoder.sampling import generate, left_pad
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+checkpoint = torch.load("runs/pretrain/model.pt", map_location=device, weights_only=True)
+model = Decoder(Config(**checkpoint["config"])).to(device)
+model.load_state_dict(checkpoint["model"])
+tokens, pad = left_pad([list(b"ROMEO:\n"), list(b"To be, or not")])
+out = generate(model, tokens.to(device), 100, temperature=0.0, pad=pad, compiled=True)
+for row, n in zip(out.tolist(), pad.tolist()):
+    print(bytes(row[n:]).decode("utf-8", errors="replace"))
+```
+
+Quantise an MLX model to 8 or 4 bits with `mlx.nn.quantize(model, group_size=64, bits=4)`:
+every linear layer and the embedding, which is also the output head, store integer
+weights with a scale and offset per group of 64. `scripts/mlx_quantization.py` measures
+what that costs (see [Quantisation](#quantisation)).
 
 LoRA in MLX: `apply_lora` freezes everything else, `nn.value_and_grad` then differentiates
 the adapters only, and `merge` folds them into the base weights:
@@ -134,10 +165,12 @@ decoder-benchmark --out benchmark.json --markdown benchmark.md
 
 ## Results (one Tesla V100, all from the scripts in `scripts/`)
 
-- **Pretraining**, 9.5M parameters on Tiny Shakespeare: 1.972 bits/byte on held-out text
-  after 1,000 steps (82 s). A 3,000-step run overfits after step 1,000, reaching 2.514.
-  Rerun with torch 2.14.1: 1.982 (81 s). Both runs predate 0.2.0, which seeds the initial
-  weights as well as the batches; before, every run started from different weights.
+- **Pretraining**, 9.5M parameters on Tiny Shakespeare: 1.978 bits/byte on held-out text
+  after 1,000 steps with `--seed 0 --deterministic` (67 s). A second run gives the same
+  weights bit for bit. Without `--deterministic`, two runs with the same seed ended at 1.985
+  and 1.975 (62.5 s each): the varying order of the GPU's additions is amplified by
+  training, and the spread is the noise in any single figure. An earlier, unseeded
+  3,000-step run overfit after step 1,000, reaching 2.514.
 - **KV cache:** no speed-up for the small model (each step is about 6 ms of launch overhead
   whatever its length). 5.0× for a 136M-parameter model at batch 8 and 1,024 new tokens,
   where recomputing the prefix dominates.
@@ -179,10 +212,12 @@ Implementation conventions that matter for this:
 - **Causal mask with a cache.** With T new queries and S cached plus new keys, query i sees
   keys up to S − T + i, the bottom-right alignment of `mask="causal"` in
   `mx.fast.scaled_dot_product_attention`.
-- **Fast kernels.** `decoder_mlx` implements RoPE and attention explicitly, as the PyTorch
-  model does, and through `mx.fast` (the default, `use_fast_kernels=True`); the tests check
-  that both paths agree. The fused attention has no dropout, so training with attention
-  dropout uses the explicit path.
+- **Fast kernels.** Both models implement attention explicitly and through fused kernels
+  (the default, `use_fast_kernels=True`): `F.scaled_dot_product_attention` in PyTorch,
+  `mx.fast` RoPE and attention in MLX. The tests check that both paths agree, with and
+  without a cache. `is_causal=True` in PyTorch aligns the mask top-left, which is wrong
+  once there is a cache, so it is used only without one. MLX's fused attention has no
+  dropout, so training with attention dropout uses the explicit path there.
 - **Tied head.** MLX has no shared parameters; the head is `embed.as_linear`. The converter
   checks that the PyTorch head equals the embedding and restores the sharing on the way back.
 - **Adam.** `mlx.optimizers.Adam(W)` defaults to `bias_correction=False`; PyTorch always
@@ -216,7 +251,7 @@ the outcome is the same model to within 4e-6 bits per byte. The tests run the sa
 comparison for 20 steps, with a 1e-5 tolerance.
 
 The bits-per-byte figure is not comparable with the 9.5M-parameter result above
-(1.972): this model is about 12 times smaller.
+(1.978): this model is about 12 times smaller.
 
 ## Benchmarks
 
@@ -225,13 +260,16 @@ and once with `--torch-device cpu`. Same weights, float32, the 9.5M-parameter mo
 median of 5 runs after 2 warm-up runs, with every interquartile range below 2% of the
 median. Xeon Gold 6132 (28 cores), Tesla V100, PyTorch 2.14.1, MLX 0.32.4 on CPU.
 
-| median time (batch 8) | PyTorch, V100 | PyTorch, CPU | MLX, CPU | MLX compiled, CPU | MLX without `mx.fast`, CPU |
-|---|---:|---:|---:|---:|---:|
-| forward, 256 tokens | 8.0 ms | 164 ms | 23.7 s | 23.6 s | 23.7 s |
-| generate 64 tokens, KV cache | 371 ms | 462 ms | 5.9 s | – | – |
-| generate 64 tokens, no cache | 387 ms | 1,142 ms | 178 s | – | – |
+| median time (batch 8) | PyTorch, V100 | PyTorch, CPU | MLX, CPU |
+|---|---:|---:|---:|
+| forward, 256 tokens | 7.0 ms | 91.8 ms | 22.7 s |
+| forward, written-out attention (`use_fast_kernels=False`) | 8.0 ms | 138 ms | 22.7 s |
+| forward, compiled (`mx.compile`) | – | – | 22.7 s |
+| generate 64 tokens, KV cache | 316 ms | 420 ms | 5.7 s |
+| generate 64 tokens, KV cache, compiled (`compiled=True`) | 115 ms | 308 ms | 6.1 s |
+| generate 64 tokens, no cache | 284 ms | 1,025 ms | 172 s |
 
-(MLX CPU times are from the `--torch-device cpu` run; the other run measured them within 1%.)
+(MLX CPU times are from the `--torch-device cpu` run; the other run measured them within 2%.)
 
 These numbers say nothing about MLX on a Mac:
 
@@ -240,17 +278,53 @@ These numbers say nothing about MLX on a Mac:
   one, and matrix products dominate the time. The MLX times are proportional to the number
   of token positions computed: a forward pass computes 8 × 256 = 2,048, cached generation
   8 × 64 = 512 (a quarter of the time) and uncached generation 8 × (1 + … + 64) = 16,640
-  (7.5 times the time). For the same reason `mx.compile`, which fuses element-wise
+  (7.6 times the time). For the same reason `mx.compile`, which fuses element-wise
   operations, changes nothing here, and neither do the `mx.fast` RoPE and attention
   kernels (`use_fast_kernels=False` gives the same time). On Apple silicon, MLX runs on the GPU through Metal.
 - **GPU against CPU compares hardware, not frameworks.** The like-for-like comparison is
   the two CPU columns.
 - **What carries over is the effect of the KV cache.** It reduces MLX's generation time 30×
-  and PyTorch's 2.5× on CPU, where the cost follows the arithmetic. On the V100 it saves only
-  4%: at batch 8 every decoding step is small, and both versions spend about 6 ms per token
-  mostly on starting the work rather than on arithmetic.
-- **Generation is not compiled.** Each decoding step has a new key length, and a new
-  shape makes `mx.compile` trace and compile again.
+  and PyTorch's 2.4× on CPU, where the cost follows the arithmetic. On the V100 it saves
+  nothing (316 ms against 284 ms without it): at batch 8 every decoding step is small, and
+  both versions spend about 5 ms per token mostly on launching kernels rather than on
+  arithmetic.
+- **Compiled generation removes most of that overhead.** `compiled=True` preallocates the
+  cache to its full length, so every step has the same shapes, and passes the position as
+  a tensor rather than a constant: the step is traced once. `torch.compile` then fuses its
+  kernels, which makes generation 2.7× faster on the V100 and 1.4× on CPU, with the same
+  tokens. `mx.compile` gains nothing on this CPU build (6.1 s against 5.7 s): it fuses only
+  element-wise work, and every step now attends to all 256 cache positions.
+- **Fused attention** (`F.scaled_dot_product_attention`) takes 13% less time than the
+  written-out attention for a PyTorch forward pass on the V100, and 33% less on CPU.
+
+## Quantisation
+
+`scripts/mlx_quantization.py` loads the pretrained model above in MLX four times: float32,
+float16, and quantised to 8 and 4 bits with `nn.quantize` (groups of 64, the scale and
+offset of each group in float32). Bits per byte are measured on the validation text, the
+logit change on 8 × 256 validation tokens, and greedy generation continues 8 validation
+prompts of 56 bytes for 200 bytes.
+
+| MLX, CPU | weights | bits/byte | largest logit change | first greedy difference | forward, 8 × 256 |
+|---|---:|---:|---:|---:|---:|
+| float32 | 38.2 MB | 1.97767 | – | – | 23.2 s |
+| float16 | 19.1 MB | 1.97756 | 0.021 | byte 91 | 19.6 s |
+| 8-bit | 10.7 MB | 1.97765 | 0.14 | byte 39 | 24.7 s |
+| 4-bit | 6.0 MB | 1.97903 | 2.1 | byte 4 | 24.2 s |
+
+(The largest float32 logit is 20.9. "First greedy difference" is the first generated byte
+at which any of the 8 continuations leaves the float32 one.)
+
+- **8 bits cost nothing measurable** in bits per byte, and 4 bits cost 0.07%, while the
+  weights shrink 3.6× and 6.4×. Not 4× and 8×: every group of 64 weights also stores its
+  scale and offset, one extra bit per weight in float32.
+- **Greedy text diverges early anyway.** Wherever the two most likely bytes are nearly tied,
+  a small change picks the other one, and from there the continuation differs; even
+  float16 does so within 200 bytes. Bits per byte, which averages over every position, is
+  the measure of quality; identical greedy text is not a realistic target.
+- **Speed is not the point on this machine.** The quantised matrix products run on MLX's
+  CPU kernels and are no faster. On Apple silicon, generation is usually limited by
+  reading the weights from memory, which quantisation reduces.
 
 ## How MLX differs from PyTorch, and why it matters on unified memory
 
@@ -279,7 +353,9 @@ These numbers say nothing about MLX on a Mac:
   training loop reseeds it from (seed, step) to make resume exact.
 - **Compilation.** `mx.compile` fuses element-wise operations; it recompiles for every new
   input shape, and arrays reached through a closure are frozen as constants unless they are
-  passed as `inputs`, for example `inputs=model.state`.
+  passed as `inputs`, for example `inputs=model.state`. Arrays the function replaces must be
+  listed in `outputs`, or the replacement is lost: the compiled decoding step declares the
+  KV cache in both.
 
 ## Data
 
@@ -296,7 +372,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126
 pip install -e ".[dev,mlx]"
 ruff check . && ruff format --check . && mypy && pytest
 
-python -m decoder.train pretrain --text data/shakespeare.txt --out runs/pretrain --steps 1000
+python -m decoder.train pretrain --text data/shakespeare.txt --out runs/pretrain --steps 1000 \
+    --deterministic
 python scripts/benchmark_generation.py runs/pretrain/model.pt
 python scripts/finetune_experiment.py data runs
 
@@ -305,6 +382,8 @@ python scripts/mlx_equivalence.py --checkpoint runs/pretrain/model.pt --text dat
 python scripts/compare_training.py --text data/shakespeare.txt --out runs/compare
 decoder-benchmark --out benchmark.json --markdown benchmark.md
 decoder-benchmark --out benchmark-cpu.json --markdown benchmark-cpu.md --torch-device cpu
+decoder-convert torch-to-mlx runs/pretrain/model.pt runs/pretrain/model.safetensors
+python scripts/mlx_quantization.py runs/pretrain/model.safetensors data/shakespeare.txt
 ```
 
 ## Licence
