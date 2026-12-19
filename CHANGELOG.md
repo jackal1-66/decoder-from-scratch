@@ -38,6 +38,8 @@ All notable changes to this project are documented here. The format follows
 - `python -m decoder.train pretrain --tokenizer bpe.json` (PyTorch trainer): trains on
   token ids and still reports bits per byte, dividing the summed loss by the bytes the
   target tokens cover, on the same held-out bytes as a byte-level model.
+- `scripts/tokenizer_experiment.py`: the same model and number of steps with bytes and
+  with BPE vocabularies of 512 to 4,096 tokens.
 
 ### Changed
 
