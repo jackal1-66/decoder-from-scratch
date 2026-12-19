@@ -33,6 +33,8 @@ All notable changes to this project are documented here. The format follows
 - `--warmup-steps`, `--eval-every` and `--eval-windows` in both trainers.
 - `scripts/scaling_study.py`: trains five sizes from 0.1M to 9.5M parameters at 20 tokens
   per parameter and fits held-out bits per byte to E + A / N^α.
+- `decoder.tokenizer`: byte-level byte-pair encoding trained from scratch (GPT-2-style
+  word splitting, deterministic ties), with `python -m decoder.tokenizer train`.
 
 ### Changed
 
