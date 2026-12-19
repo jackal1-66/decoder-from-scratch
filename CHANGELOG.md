@@ -35,6 +35,9 @@ All notable changes to this project are documented here. The format follows
   per parameter and fits held-out bits per byte to E + A / N^α.
 - `decoder.tokenizer`: byte-level byte-pair encoding trained from scratch (GPT-2-style
   word splitting, deterministic ties), with `python -m decoder.tokenizer train`.
+- `python -m decoder.train pretrain --tokenizer bpe.json` (PyTorch trainer): trains on
+  token ids and still reports bits per byte, dividing the summed loss by the bytes the
+  target tokens cover, on the same held-out bytes as a byte-level model.
 
 ### Changed
 
