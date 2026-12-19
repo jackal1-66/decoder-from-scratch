@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.amp.grad_scaler import GradScaler
 
+from decoder.config import config_with
 from decoder.lora import apply_lora
 from decoder.model import Config, Decoder
 
@@ -203,6 +204,11 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--dropout", type=float, default=0.2)
+    p.add_argument(
+        "--config",
+        default="{}",
+        help="pretrain: model fields to change from Config(), as JSON, e.g. '{\"n_layers\": 4}'",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
         "--grad-accum",
@@ -216,6 +222,8 @@ def main() -> None:
         help="deterministic CUDA kernels: the same seed gives the same weights, bit for bit",
     )
     args = p.parse_args()
+    if args.mode == "finetune" and args.config != "{}":
+        p.error("--config is for pretrain; finetune takes the model from --init")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.deterministic:
         # Some CUDA backward kernels accumulate with atomics in whatever order threads
@@ -227,7 +235,10 @@ def main() -> None:
     torch.manual_seed(args.seed)  # model and LoRA initialisation; train() reseeds the batches
     data = load_bytes(args.text, args.gutenberg)
     if args.mode == "pretrain":
-        config = Config(dropout=args.dropout)
+        try:
+            config = config_with(args.config, dropout=args.dropout)
+        except ValueError as err:
+            p.error(f"--config: {err}")
         model = Decoder(config)
         train_data, val = split(data, 0.1)
         evals = {"val": val}

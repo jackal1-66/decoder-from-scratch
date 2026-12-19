@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import decoder.train as train_module
+from decoder.config import config_with
 from decoder.lora import apply_lora
 from decoder.model import Config, Decoder
 from decoder.train import TrainConfig, eval_batches, load_bytes, lr_at, split, train
@@ -144,3 +145,34 @@ def test_deterministic_flag_selects_deterministic_kernels(
         assert summary["deterministic"] == bool(flags)
     assert calls == [True]
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+
+
+def test_config_with_changes_the_given_fields() -> None:
+    config = config_with('{"d_model": 192, "n_layers": 4}', dropout=0.1)
+    assert (config.d_model, config.n_layers, config.dropout) == (192, 4, 0.1)
+    assert config.n_heads == Config().n_heads
+    for text, message in [("[1]", "JSON object"), ("{", "not JSON"),
+                          ('{"layers": 4}', "unknown Config fields"),
+                          ('{"dropout": 0.0}', "own options"),
+                          ('{"d_model": 100}', "divisible")]:  # fmt: skip
+        with pytest.raises(ValueError, match=message):
+            config_with(text, dropout=0.1)
+
+
+def test_pretrain_builds_the_model_from_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = tmp_path / "text.txt"
+    text.write_bytes(b"to be or not to be " * 100)
+    monkeypatch.setattr(train_module, "train", lambda *args, **kwargs: {})
+    (tmp_path / "run").mkdir()  # train() would create it
+    argv = ["decoder.train", "pretrain", "--text", str(text), "--out", str(tmp_path / "run"),
+            "--config", '{"d_model": 96, "n_layers": 2}']  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    train_module.main()
+    checkpoint = torch.load(tmp_path / "run" / "model.pt", weights_only=True)
+    assert checkpoint["config"]["d_model"] == 96 and checkpoint["config"]["n_layers"] == 2
+    assert checkpoint["model"]["embed.weight"].shape == (256, 96)
+    monkeypatch.setattr(sys, "argv", [*argv[:2], "--config", "{bad", *argv[2:6]])
+    with pytest.raises(SystemExit):
+        train_module.main()
