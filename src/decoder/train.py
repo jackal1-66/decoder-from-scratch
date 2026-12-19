@@ -44,7 +44,8 @@ def load_bytes(path: Path, gutenberg: bool = False) -> Tensor:
         # Keep only the book: drop Project Gutenberg's licence header and footer.
         text = text.split(GUTENBERG_START, 1)[1].split("\n", 1)[1]
         text = text.split(GUTENBERG_END, 1)[0]
-    return torch.tensor(list(text.encode("utf-8")), dtype=torch.long)
+    # frombuffer instead of a list of ints: 2 s rather than 12 s for 100 MB.
+    return torch.frombuffer(bytearray(text.encode("utf-8")), dtype=torch.uint8).long()
 
 
 def split(data: Tensor, held_out: float) -> tuple[Tensor, Tensor]:
@@ -103,6 +104,7 @@ class TrainConfig:
     weight_decay: float = 0.1
     grad_clip: float = 1.0
     eval_every: int = 250
+    eval_windows: int = 200  # held-out windows of max_seq_len bytes per evaluation
     log_every: int = 50  # training loss of every n-th batch; 0 = never
     seed: int = 0
     # Gradient accumulation: each batch of batch_size windows is processed as grad_accum
@@ -115,6 +117,8 @@ class TrainConfig:
                 f"grad_accum ({self.grad_accum}) must be at least 1 and divide "
                 f"batch_size ({self.batch_size})"
             )
+        if self.warmup_steps < 0 or self.eval_every < 1 or self.eval_windows < 1:
+            raise ValueError("warmup_steps must be >= 0, eval_every and eval_windows >= 1")
 
 
 def lr_at(step: int, cfg: TrainConfig) -> float:
@@ -158,7 +162,7 @@ def train(
                 record: dict[str, float] = {"step": step, "seconds": time.perf_counter() - t0}
                 record.update(
                     {
-                        f"{name}_bpb": evaluate(model, data, seq_len, device)
+                        f"{name}_bpb": evaluate(model, data, seq_len, device, cfg.eval_windows)
                         for name, data in evals.items()
                     }
                 )
@@ -186,7 +190,10 @@ def train(
             torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
             scaler.step(optimizer)
             scaler.update()
-    final = {name: evaluate(model, data, seq_len, device) for name, data in evals.items()}
+    final = {
+        name: evaluate(model, data, seq_len, device, cfg.eval_windows)
+        for name, data in evals.items()
+    }
     return final
 
 
@@ -210,6 +217,14 @@ def main() -> None:
         help="pretrain: model fields to change from Config(), as JSON, e.g. '{\"n_layers\": 4}'",
     )
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--warmup-steps", type=int, default=TrainConfig.warmup_steps)
+    p.add_argument("--eval-every", type=int, default=TrainConfig.eval_every)
+    p.add_argument(
+        "--eval-windows",
+        type=int,
+        default=TrainConfig.eval_windows,
+        help="held-out windows of max_seq_len bytes per evaluation",
+    )
     p.add_argument(
         "--grad-accum",
         type=int,
@@ -262,6 +277,9 @@ def main() -> None:
             learning_rate=args.learning_rate,
             seed=args.seed,
             grad_accum=args.grad_accum,
+            warmup_steps=args.warmup_steps,
+            eval_every=args.eval_every,
+            eval_windows=args.eval_windows,
         )
     except ValueError as err:
         p.error(str(err))

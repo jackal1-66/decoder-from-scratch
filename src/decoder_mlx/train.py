@@ -218,7 +218,10 @@ def train(
                 step % cfg.eval_every == 0 or step == cfg.steps
             ) and not evaluated_before_checkpoint:
                 record: dict[str, float] = {"step": step, "seconds": time.perf_counter() - t0}
-                record |= {f"{n}_bpb": evaluate(model, d, seq_len) for n, d in evals.items()}
+                record |= {
+                    f"{n}_bpb": evaluate(model, d, seq_len, cfg.eval_windows)
+                    for n, d in evals.items()
+                }
                 log.write(json.dumps(record) + "\n")
                 log.flush()
                 logger.info(json.dumps(record))
@@ -238,7 +241,7 @@ def train(
                 log.write(
                     json.dumps({"step": step, "train_bpb": _scalar(loss) / math.log(2)}) + "\n"
                 )
-    return {name: evaluate(model, data, seq_len) for name, data in evals.items()}
+    return {name: evaluate(model, data, seq_len, cfg.eval_windows) for name, data in evals.items()}
 
 
 def main() -> None:
@@ -261,6 +264,14 @@ def main() -> None:
         help="pretrain: model fields to change from Config(), as JSON, e.g. '{\"n_layers\": 4}'",
     )
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--warmup-steps", type=int, default=TrainConfig.warmup_steps)
+    p.add_argument("--eval-every", type=int, default=TrainConfig.eval_every)
+    p.add_argument(
+        "--eval-windows",
+        type=int,
+        default=TrainConfig.eval_windows,
+        help="held-out windows of max_seq_len bytes per evaluation",
+    )
     p.add_argument(
         "--grad-accum",
         type=int,
@@ -305,6 +316,9 @@ def main() -> None:
             learning_rate=args.learning_rate,
             seed=args.seed,
             grad_accum=args.grad_accum,
+            warmup_steps=args.warmup_steps,
+            eval_every=args.eval_every,
+            eval_windows=args.eval_windows,
         )
     except ValueError as err:
         p.error(str(err))

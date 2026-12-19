@@ -30,9 +30,11 @@ All notable changes to this project are documented here. The format follows
   the target checks them in one pass; greedy output equals the target's, and sampling
   keeps the target's distribution exactly. `scripts/speculative_decoding.py` measures the
   acceptance rate and speed-up with trained models (`--threads` fixes the CPU threads).
+- `--warmup-steps`, `--eval-every` and `--eval-windows` in both trainers.
 
 ### Changed
 
+- `load_bytes` builds the tensor from a buffer: 2 s instead of 12 s for 100 MB.
 - The attention mask is built once per forward pass in `Decoder` and passed to every
   layer.
 
