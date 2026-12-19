@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -122,3 +123,24 @@ def test_main_seeds_the_initial_weights(tmp_path: Path, monkeypatch: pytest.Monk
     for name, value in initial[0].items():
         torch.testing.assert_close(same_seed[name], value, rtol=0, atol=0)
     assert not torch.equal(other_seed["embed.weight"], initial[0]["embed.weight"])
+
+
+def test_deterministic_flag_selects_deterministic_kernels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = tmp_path / "text.txt"
+    text.write_bytes(b"to be or not to be " * 100)
+    calls: list[bool] = []
+    monkeypatch.setattr(torch, "use_deterministic_algorithms", calls.append)
+    monkeypatch.setattr(train_module, "train", lambda *args, **kwargs: {})
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    for run, flags in enumerate([[], ["--deterministic"]]):
+        out = tmp_path / f"run{run}"
+        out.mkdir()  # train() would create it
+        argv = ["decoder.train", "pretrain", "--text", str(text), "--out", str(out), *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+        train_module.main()
+        summary = json.loads((out / "summary.json").read_text())
+        assert summary["deterministic"] == bool(flags)
+    assert calls == [True]
+    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"

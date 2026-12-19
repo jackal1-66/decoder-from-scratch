@@ -71,21 +71,38 @@ class KVCache:
     are immutable values: slice assignment rebinds ``self.k[layer]`` to a new array in the
     lazy graph rather than writing into the old buffer, and MLX reuses the buffer when
     the old array has no other reference.
+
+    With ``fixed_shape``, ``update`` returns the whole ``max_seq_len`` buffer instead of
+    the positions written so far, as in the PyTorch cache: every decoding step then has
+    the same shapes, which ``mx.compile`` needs.
     """
 
-    def __init__(self, config: Config, batch: int, dtype: mx.Dtype = mx.float32) -> None:
+    def __init__(
+        self, config: Config, batch: int, dtype: mx.Dtype = mx.float32, fixed_shape: bool = False
+    ) -> None:
         if batch < 1:
             raise ValueError(f"batch must be positive, got {batch}")
         self.batch = batch
+        self.fixed_shape = fixed_shape
         shape = (batch, config.n_kv_heads, config.max_seq_len, config.head_dim)
         self.k = [mx.zeros(shape, dtype=dtype) for _ in range(config.n_layers)]
         self.v = [mx.zeros(shape, dtype=dtype) for _ in range(config.n_layers)]
 
-    def update(self, layer: int, start: int, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
-        """Store k, v (B, K, T, D) at positions start..start+T; return all S = start+T."""
+    def update(
+        self, layer: int, start: int | mx.array, k: mx.array, v: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Store k, v (B, K, T, D) at positions start..start+T; return the keys and values
+        of positions 0..start+T, or of all ``max_seq_len`` positions if fixed_shape.
+
+        ``start`` may be an array only with fixed_shape (compiled decoding).
+        """
+        offset = mx.array(start, dtype=mx.int32).reshape(1)
+        self.k[layer] = mx.slice_update(self.k[layer], k, offset, axes=(2,))
+        self.v[layer] = mx.slice_update(self.v[layer], v, offset, axes=(2,))
+        if self.fixed_shape:
+            return self.k[layer], self.v[layer]
+        assert isinstance(start, int), "an array start needs a fixed_shape cache"
         end = start + k.shape[2]
-        self.k[layer][:, :, start:end] = k
-        self.v[layer][:, :, start:end] = v
         return self.k[layer][:, :, :end], self.v[layer][:, :, :end]
 
 
@@ -106,8 +123,17 @@ class Attention(nn.Module):
         self.dropout = nn.Dropout(config.dropout)
 
     def __call__(
-        self, x: mx.array, cos: mx.array, sin: mx.array, start: int, cache: KVCache | None
+        self,
+        x: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        start: int | mx.array,
+        cache: KVCache | None,
+        mask: mx.array | None,
     ) -> mx.array:
+        """``cos``, ``sin``: rotation tables (T, D) of the T positions start..start+T.
+        ``mask``: True where a query may see a key, (T, S) or (B, 1, T, S); None for the
+        plain causal mask of the T queries over themselves."""
         B, T, _ = x.shape
         H, K, D = self.n_heads, self.n_kv_heads, self.head_dim
         q = self.wq(x).reshape(B, T, H, D).transpose(0, 2, 1, 3)  # (B, H, T, D)
@@ -117,40 +143,39 @@ class Attention(nn.Module):
         if self.use_fast_kernels:
             q, k = self._fast_rope(q, start), self._fast_rope(k, start)
         else:
-            positions = slice(start, start + T)
-            q, k = (
-                apply_rope(q, cos[positions], sin[positions]),
-                apply_rope(k, cos[positions], sin[positions]),
-            )
+            q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if cache is not None:
             k, v = cache.update(self.layer, start, k, v)  # now (B, K, S, D)
 
         if self.use_fast_kernels and not (self.training and self.attn_dropout > 0):
             # Handles GQA (K < H) itself, without materialising repeated keys and values.
+            # "causal" aligns the mask bottom-right, so it is also right for a cache
+            # filled from position 0; the explicit mask covers everything else.
             out = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=1 / math.sqrt(D), mask="causal"
+                q, k, v, scale=1 / math.sqrt(D), mask="causal" if mask is None else mask
             )
         else:
-            out = self._explicit_attention(q, k, v, start)
+            out = self._explicit_attention(q, k, v, mask)
         return self.wo(out.transpose(0, 2, 1, 3).reshape(B, T, H * D))
 
-    def _fast_rope(self, x: mx.array, start: int) -> mx.array:
+    def _fast_rope(self, x: mx.array, start: int | mx.array) -> mx.array:
         # traditional=False: half-split pairs (i, i + D/2), as apply_rope.
         return mx.fast.rope(
             x, self.head_dim, traditional=False, base=self.rope_base, scale=1.0, offset=start
         )
 
-    def _explicit_attention(self, q: mx.array, k: mx.array, v: mx.array, start: int) -> mx.array:
-        T, S = q.shape[2], k.shape[2]
+    def _explicit_attention(
+        self, q: mx.array, k: mx.array, v: mx.array, mask: mx.array | None
+    ) -> mx.array:
+        if mask is None:  # causal, bottom-right aligned as mask="causal"
+            T, S = q.shape[2], k.shape[2]
+            mask = mx.arange(S)[None, :] <= mx.arange(S - T, S)[:, None]
         # GQA: each group of H/K query heads reads the same key/value head.
         group = self.n_heads // self.n_kv_heads
         k = mx.repeat(k, group, axis=1)  # (B, H, S, D)
         v = mx.repeat(v, group, axis=1)
         scores = (q @ k.transpose(0, 1, 3, 2)) / math.sqrt(self.head_dim)  # (B, H, T, S)
-        # Query i sits at absolute position start + i and may see keys j <= start + i.
-        query_pos = mx.arange(start, start + T)[:, None]
-        key_pos = mx.arange(S)[None, :]
-        scores = mx.where(key_pos > query_pos, -mx.inf, scores)
+        scores = mx.where(mask, scores, -mx.inf)
         weights = mx.softmax(scores.astype(mx.float32), axis=-1).astype(q.dtype)
         out: mx.array = self.dropout(weights) @ v  # (B, H, T, D)
         return out
@@ -178,9 +203,15 @@ class Block(nn.Module):
         self.ff = SwiGLU(config)
 
     def __call__(
-        self, x: mx.array, cos: mx.array, sin: mx.array, start: int, cache: KVCache | None
+        self,
+        x: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        start: int | mx.array,
+        cache: KVCache | None,
+        mask: mx.array | None,
     ) -> mx.array:
-        x = x + self.attn(self.attn_norm(x), cos, sin, start, cache)
+        x = x + self.attn(self.attn_norm(x), cos, sin, start, cache, mask)
         return x + self.ff(self.ff_norm(x))
 
 
@@ -214,31 +245,78 @@ class Decoder(nn.Module):
                 std = 0.02 / math.sqrt(2 * self.config.n_layers)
                 proj.weight = std * mx.random.normal(proj.weight.shape)
 
-    def __call__(self, tokens: mx.array, start: int = 0, cache: KVCache | None = None) -> mx.array:
+    def __call__(
+        self,
+        tokens: mx.array,
+        start: int | mx.array = 0,
+        cache: KVCache | None = None,
+        pad: mx.array | None = None,
+    ) -> mx.array:
         """Logits (B, T, V) for integer tokens (B, T) occupying positions start..start+T.
 
         Shapes and dtypes are checked; token values are not, because that would force an
         evaluation on every call (``decoder_mlx.sampling.generate`` checks its prompt).
+        ``start`` may be a 0-d integer array when ``cache`` has a fixed shape: then one
+        ``mx.compile``-d decoding step serves every position. It is not range-checked
+        either, for the same reason. ``pad`` (B,): row b starts with pad[b] padding tokens,
+        which no position attends to (see ``decoder.model.Decoder.forward``).
         """
         if tokens.ndim != 2 or not mx.issubdtype(tokens.dtype, mx.integer):
             raise ValueError(
                 f"tokens must be an integer array of shape (B, T), got {tokens.dtype} "
                 f"{tokens.shape}"
             )
-        if start < 0:
-            raise ValueError(f"start must be non-negative, got {start}")
-        if start + tokens.shape[1] > self.config.max_seq_len:
-            raise ValueError(
-                f"positions {start}..{start + tokens.shape[1]} exceed max_seq_len "
-                f"{self.config.max_seq_len}"
-            )
+        T = tokens.shape[1]
+        if isinstance(start, int):
+            if start < 0:
+                raise ValueError(f"start must be non-negative, got {start}")
+            if start + T > self.config.max_seq_len:
+                raise ValueError(
+                    f"positions {start}..{start + T} exceed max_seq_len {self.config.max_seq_len}"
+                )
+        elif cache is None or not cache.fixed_shape:
+            raise ValueError("an array start needs a KVCache with fixed_shape=True")
         if cache is not None and cache.batch != tokens.shape[0]:
             raise ValueError(f"cache batch {cache.batch} != tokens batch {tokens.shape[0]}")
+        positions = start + mx.arange(T)
+        if pad is not None and pad.shape != (tokens.shape[0],):
+            raise ValueError(f"pad must have shape ({tokens.shape[0]},), got {pad.shape}")
+        mask = self._attention_mask(start, positions, cache, pad)
+        cos, sin = self._cos[positions], self._sin[positions]
         x = self.embed(tokens)
         for block in self.blocks:
-            x = block(x, self._cos, self._sin, start, cache)
+            x = block(x, cos, sin, start, cache, mask)
         logits: mx.array = self.embed.as_linear(self.norm(x))
         return logits
+
+    def _attention_mask(
+        self,
+        start: int | mx.array,
+        positions: mx.array,
+        cache: KVCache | None,
+        pad: mx.array | None,
+    ) -> mx.array | None:
+        """True where query i may see key j: (T, S), or (B, 1, T, S) with padding; None for
+        the causal mask aligned bottom-right (no cache, or a cache that grows)."""
+        if cache is None:
+            key_pos = positions
+        elif cache.fixed_shape:
+            # All positions: those not yet written are later than every query and
+            # masked like the future.
+            key_pos = mx.arange(self.config.max_seq_len)
+        else:
+            assert isinstance(start, int)  # checked in __call__
+            key_pos = mx.arange(start + positions.shape[0])
+        if pad is None:
+            if cache is None or not cache.fixed_shape:
+                return None
+            return key_pos[None, :] <= positions[:, None]
+        allowed = key_pos[None, :] <= positions[:, None]  # (T, S)
+        # Padding keys are hidden; every query still sees itself, so that a padding query
+        # has at least one key (an all-masked row would give NaN, which spreads).
+        not_padding = key_pos[None, None, :] >= pad[:, None, None]  # (B, 1, S)
+        itself = key_pos[None, :] == positions[:, None]  # (T, S)
+        return ((allowed & not_padding) | itself)[:, None]  # (B, 1, T, S)
 
     def num_parameters(self) -> int:
         return sum(p.size for p in flat_parameters(self.parameters()).values())

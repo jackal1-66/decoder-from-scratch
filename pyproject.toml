@@ -53,4 +53,8 @@ implicit_reexport = true
 testpaths = ["tests"]
 markers = ["gpu: needs a CUDA GPU; skipped in CI"]
 # A new deprecation in torch or MLX should fail the tests, not scroll past.
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # torch 2.4's inductor deep-copies itertools objects, deprecated in Python 3.12.
+    "ignore:Pickle, copy, and deepcopy support will be removed from itertools:DeprecationWarning",
+]

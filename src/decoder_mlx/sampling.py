@@ -5,6 +5,8 @@ global generator: the same key gives the same tokens. ``generate`` splits its ke
 one subkey per new token.
 """
 
+from collections.abc import Sequence
+
 import mlx.core as mx
 
 from decoder_mlx.model import Decoder, KVCache
@@ -65,6 +67,17 @@ def sample_next(
     return mx.random.categorical(filtered, axis=-1, key=key)
 
 
+def left_pad(prompts: Sequence[Sequence[int]], pad_token: int = 0) -> tuple[mx.array, mx.array]:
+    """Prompts of different lengths as one batch: (B, max length) int32 tokens, each row
+    left-padded with ``pad_token``, and the number of padding tokens per row (B,)."""
+    if not prompts or any(len(p) == 0 for p in prompts):
+        raise ValueError("need at least one prompt, and no empty prompt")
+    width = max(len(p) for p in prompts)
+    pad = mx.array([width - len(p) for p in prompts], dtype=mx.int32)
+    tokens = mx.array([[pad_token] * (width - len(p)) + list(p) for p in prompts], dtype=mx.int32)
+    return tokens, pad
+
+
 def generate(
     model: Decoder,
     prompt: mx.array,
@@ -74,12 +87,21 @@ def generate(
     top_p: float | None = None,
     use_cache: bool = True,
     key: mx.array | None = None,
+    compiled: bool = False,
+    pad: mx.array | None = None,
 ) -> mx.array:
     """Extend prompt (B, T0) of token ids by max_new_tokens tokens; returns (B, T0 + new).
 
     Puts the model in eval mode. With the cache: one forward pass over the prompt, then
     one pass per new token over that token alone; without: a full pass over the whole
     sequence for every token. Both give the same tokens (``tests/test_mlx_sampling.py``).
+
+    ``compiled`` runs the decoding step through ``mx.compile``. It needs the cache, which
+    then keeps a fixed shape and gets the position as an array, so that one compiled step
+    serves every position.
+
+    ``pad`` (B,): the prompt rows are left-padded by that many tokens (see ``left_pad``);
+    the output rows keep the padding.
     """
     config = model.config
     if prompt.ndim != 2 or prompt.shape[1] == 0 or not mx.issubdtype(prompt.dtype, mx.integer):
@@ -96,6 +118,12 @@ def generate(
             f"max_seq_len ({config.max_seq_len})"
         )
     _check_sampling(temperature, top_k, top_p, key, config.vocab_size)
+    if compiled and not use_cache:
+        raise ValueError("compiled decoding needs use_cache=True")
+    if pad is not None and (
+        pad.shape != (prompt.shape[0],) or not mx.all((pad >= 0) & (pad < prompt.shape[1])).item()
+    ):
+        raise ValueError("pad must be (B,) with 0 <= pad < prompt length")
 
     model.eval()
     keys = mx.random.split(key, max_new_tokens) if key is not None else None
@@ -108,15 +136,29 @@ def generate(
     # mx.eval every step keeps the lazy graph, and with it memory, from growing.
     tokens = prompt
     if use_cache:
-        cache = KVCache(config, prompt.shape[0], model.embed.weight.dtype)
-        logits = model(prompt, start=0, cache=cache)[:, -1]
+        # The activations' dtype; the embedding's weight is packed uint32 once quantised.
+        cache = KVCache(config, prompt.shape[0], model.norm.weight.dtype, fixed_shape=compiled)
+
+        def decode(token: mx.array, position: int | mx.array) -> mx.array:
+            return model(token, start=position, cache=cache, pad=pad)[:, -1]
+
+        # The cache lists are inputs and outputs: the compiled step reads the arrays they
+        # hold and puts the updated ones back. The weights are inputs, not constants.
+        step = (
+            mx.compile(decode, inputs=[model.state, cache.k, cache.v], outputs=[cache.k, cache.v])
+            if compiled
+            else decode
+        )
+        logits = model(prompt, start=0, cache=cache, pad=pad)[:, -1]
         for i in range(max_new_tokens):
             nxt = next_token(logits, i)
             tokens = mx.concatenate([tokens, nxt], axis=1)
-            logits = model(nxt, start=tokens.shape[1] - 1, cache=cache)[:, -1]
+            position = tokens.shape[1] - 1
+            logits = step(nxt, mx.array(position) if compiled else position)
             mx.eval(tokens, logits)
     else:
         for i in range(max_new_tokens):
-            tokens = mx.concatenate([tokens, next_token(model(tokens)[:, -1], i)], axis=1)
+            logits = model(tokens, pad=pad)[:, -1]
+            tokens = mx.concatenate([tokens, next_token(logits, i)], axis=1)
             mx.eval(tokens)
     return tokens

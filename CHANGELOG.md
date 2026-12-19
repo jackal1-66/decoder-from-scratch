@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- PyTorch model: fused attention through `F.scaled_dot_product_attention`, selected by
+  `Decoder(config, use_fast_kernels=True)` (the default) as in the MLX model.
+- Compiled decoding in both frameworks: `generate(..., compiled=True)` runs the decoding
+  step through `torch.compile` or `mx.compile`. `KVCache(..., fixed_shape=True)` keeps the
+  cache at `max_seq_len` positions, and the model accepts the position as a tensor or
+  array, so one compiled step serves every position.
+- `decoder-benchmark` times PyTorch without the fused attention and compiled generation
+  in both frameworks.
+- Prompts of different lengths in one batch, in both frameworks: `left_pad(prompts)` and
+  `generate(..., pad=pad)`; padding tokens are masked, and each row gives the tokens of
+  its prompt generated alone.
+- `scripts/mlx_quantization.py`: weight size, bits per byte, logit change and speed of a
+  trained MLX model in float16 and with 8- and 4-bit quantisation (`nn.quantize`).
+- `python -m decoder.train --deterministic`: deterministic CUDA kernels, so that two runs
+  with the same seed give the same weights bit for bit (about 7% slower on a V100).
+
+### Changed
+
+- The attention mask is built once per forward pass in `Decoder` and passed to every
+  layer.
+
+### Fixed
+
+- PyTorch model called with `start > 0` and no cache: the mask assumed the keys started
+  at position 0, so queries could see later positions.
+- MLX `generate` with a quantised model: the KV cache took the embedding's dtype, which
+  quantisation turns into packed `uint32`, and cached generation produced garbage.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added

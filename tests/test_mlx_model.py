@@ -68,6 +68,36 @@ def test_incremental_decoding_with_cache_matches_full_forward(
     assert_close(mx.concatenate([prefill, *steps], axis=1), full)
 
 
+@pytest.mark.parametrize("use_fast_kernels", [True, False])
+@pytest.mark.parametrize("array_start", [False, True])
+def test_fixed_shape_cache_matches_full_forward(
+    config: Config, use_fast_kernels: bool, array_start: bool
+) -> None:
+    mx.random.seed(0)
+    model = Decoder(config, use_fast_kernels)
+    model.eval()
+    tokens = random_tokens(config, (2, 16))
+    cache = KVCache(config, batch=2, fixed_shape=True)
+    chunks = [model(tokens[:, :5], start=0, cache=cache)]
+    for t in range(5, 16, 2):
+        start = mx.array(t) if array_start else t
+        chunks.append(model(tokens[:, t : t + 2], start=start, cache=cache))
+    assert cache.k[0].shape[2] == config.max_seq_len
+    assert_close(mx.concatenate(chunks, axis=1), model(tokens))
+
+
+def test_array_start_needs_a_fixed_shape_cache(mlx_model: Decoder, config: Config) -> None:
+    tokens = random_tokens(config, (2, 1))
+    for cache in (None, KVCache(config, batch=2)):
+        with pytest.raises(ValueError, match="fixed_shape"):
+            mlx_model(tokens, start=mx.array(3), cache=cache)
+
+
+def test_start_without_cache_only_shifts_positions(mlx_model: Decoder, config: Config) -> None:
+    tokens = random_tokens(config, (2, 10))
+    assert_close(mlx_model(tokens, start=7), mlx_model(tokens))
+
+
 def test_fast_kernels_match_explicit_rope_and_attention(config: Config) -> None:
     fast, explicit = twin_models(config)
     tokens = random_tokens(config, (2, 16))

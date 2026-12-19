@@ -17,6 +17,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -209,8 +210,19 @@ def main() -> None:
         default=1,
         help=f"micro-batches per batch (must divide {TrainConfig.batch_size})",
     )
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="deterministic CUDA kernels: the same seed gives the same weights, bit for bit",
+    )
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if args.deterministic:
+        # Some CUDA backward kernels accumulate with atomics in whatever order threads
+        # finish, so two runs with the same seed drift apart. cuBLAS reads this variable
+        # when it first starts, i.e. before the first matrix product of the process.
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
 
     torch.manual_seed(args.seed)  # model and LoRA initialisation; train() reseeds the batches
     data = load_bytes(args.text, args.gutenberg)
@@ -248,7 +260,8 @@ def main() -> None:
         "mode": args.mode, "text": str(args.text), "lora_rank": args.lora_rank,
         "model_config": asdict(config), "train_config": asdict(cfg),
         "parameters": model.num_parameters(), "trainable_parameters": trainable,
-        "train_bytes": len(train_data), "final_bpb": final,
+        "train_bytes": len(train_data), "deterministic": args.deterministic,
+        "final_bpb": final,
     }  # fmt: skip
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if args.mode == "pretrain":
