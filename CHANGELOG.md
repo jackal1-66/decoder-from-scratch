@@ -25,6 +25,11 @@ All notable changes to this project are documented here. The format follows
   with the same seed give the same weights bit for bit (about 7% slower on a V100).
 - `--config` for pretraining in both trainers: the model fields to change from `Config()`,
   as JSON, e.g. `--config '{"d_model": 192, "n_layers": 4}'`.
+- Speculative decoding in both frameworks: `speculative_generate(target, draft, prompt, ...)`
+  in `decoder.speculative` and `decoder_mlx.speculative`. A draft model proposes tokens and
+  the target checks them in one pass; greedy output equals the target's, and sampling
+  keeps the target's distribution exactly. `scripts/speculative_decoding.py` measures the
+  acceptance rate and speed-up with trained models.
 
 ### Changed
 
