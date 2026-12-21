@@ -176,3 +176,33 @@ def test_pretrain_builds_the_model_from_config(
     monkeypatch.setattr(sys, "argv", [*argv[:2], "--config", "{bad", *argv[2:6]])
     with pytest.raises(SystemExit):
         train_module.main()
+
+
+def test_training_options_reach_the_train_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = tmp_path / "text.txt"
+    text.write_bytes(b"to be or not to be " * 100)
+    configs: list[TrainConfig] = []
+
+    def record(model: Decoder, data: object, evals: object, cfg: TrainConfig, out: Path,
+               *args: object) -> dict[str, float]:  # fmt: skip
+        configs.append(cfg)
+        out.mkdir(parents=True)
+        return {}
+
+    monkeypatch.setattr(train_module, "train", record)
+    argv = ["decoder.train", "pretrain", "--text", str(text), "--out", str(tmp_path / "run"),
+            "--warmup-steps", "7", "--eval-every", "9", "--eval-windows", "11"]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    train_module.main()
+    assert (configs[0].warmup_steps, configs[0].eval_every, configs[0].eval_windows) == (7, 9, 11)
+    monkeypatch.setattr(sys, "argv", [*argv[:-2], "--eval-windows", "0"])
+    with pytest.raises(SystemExit):
+        train_module.main()
+
+
+def test_load_bytes_gives_the_utf8_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "text.txt"
+    path.write_text("Ünïcödé text\n", encoding="utf-8")
+    assert load_bytes(path).tolist() == list("Ünïcödé text\n".encode())

@@ -379,6 +379,38 @@ step took 4.6 and 6.2 ms in the two V100 runs, hours apart.)
 - **Where it pays off** is where the target's step is many times the draft's: a target
   large enough that each step is limited by reading its weights, with a draft far smaller.
 
+## Scaling
+
+`scripts/scaling_study.py` trains five models of the same family on enwik8 (the first
+100 MB of an English Wikipedia dump; Shakespeare is too small for this), each on 20 bytes
+per parameter, the compute-optimal ratio of Hoffmann et al. (2022). The recipe is that of
+`decoder.train` (batches of 64 × 256 bytes, learning rate 1e-3, cosine decay), with warm-up
+over 10% of the steps, at most 100, and no dropout. Validation is 2,000 windows (512 KB)
+of the held-out last 10%. One V100, `--deterministic`.
+
+| size | parameters (without embedding) | d_model × layers | steps | bytes seen | training time | bits/byte | fit |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 0.1M | 115,008 (98,624) | 64 × 2 | 141 | 2.3M | 3.3 s | 4.196 | 4.202 |
+| 0.3M | 320,160 (295,584) | 96 × 3 | 391 | 6.4M | 7.6 s | 2.884 | 2.853 |
+| 1.1M | 1,086,880 (1,045,920) | 160 × 4 | 1,327 | 21.7M | 31 s | 1.994 | 2.041 |
+| 3.8M | 3,754,752 (3,689,216) | 256 × 5 | 4,584 | 75.1M | 178 s | 1.673 | 1.638 |
+| 9.5M | 9,540,480 (9,442,176) | 384 × 6 | 11,647 | 190.8M | 756 s | 1.467 | 1.476 |
+
+The fit, by least squares over the non-embedding parameters N (Kaplan et al., 2020), is
+bits/byte = 1.24 + 1710 · N^−0.55, with an rms error of 0.030.
+
+- **Along the compute-optimal line the loss keeps falling** with size: from 4.20 to 1.47
+  bits/byte for 7,900 times the compute
+  (6 · N · bytes: 1.4 × 10^12 to 1.1 × 10^16 FLOPs).
+- **The exponent, 0.55, is much steeper than published ones** (0.34 for N in Hoffmann et
+  al.). With the batch fixed, 20 bytes per parameter gives the smallest model only 141
+  optimiser steps, so it is short of steps as much as of parameters; real studies scale
+  the batch and learning rate with the model. Read the fit as a description of this
+  recipe, and E = 1.24 as a fitted constant rather than the entropy of the text: five
+  points leave it poorly determined.
+- **The largest model sees the training text 1.9 times**, the others less than once; no
+  model overfit: every run ended within 0.002 bits/byte of its best evaluation.
+
 ## How MLX differs from PyTorch, and why it matters on unified memory
 
 - **One memory, no devices.** On Apple silicon, CPU and GPU share the same physical memory.
@@ -417,6 +449,9 @@ step took 4.6 and 6.2 ms in the two V100 runs, hours apart.)
 - *Alice's Adventures in Wonderland*, Project Gutenberg eBook #11 (public domain in the
   US); the Gutenberg licence header and footer are stripped before use; sha256 of the
   downloaded file `01b38ea4…725e`.
+- enwik8, the first 10^8 bytes of an English Wikipedia dump (Hutter Prize), from
+  http://mattmahoney.net/dc/enwik8.zip; Wikipedia text under its licence (CC BY-SA /
+  GFDL); sha256 of the unzipped file `2b49720e…24a8`.
 
 ## Reproducing
 
@@ -449,6 +484,11 @@ python scripts/speculative_decoding.py runs/pretrain/model.pt runs/draft-0.8m/mo
 ```
 
 (and the same two for `runs/draft-0.1m`).
+
+```bash
+python scripts/scaling_study.py run data/enwik8 runs/scaling
+python scripts/scaling_study.py fit runs/scaling > scaling.json
+```
 
 ## Licence
 
