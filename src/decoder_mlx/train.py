@@ -39,7 +39,7 @@ import torch
 from mlx.utils import tree_map, tree_unflatten
 from torch import Tensor
 
-from decoder.config import Config
+from decoder.config import config_with
 from decoder.train import TrainConfig, batch, eval_batches, load_bytes, lr_at, split
 from decoder_mlx.checkpoint import (
     CheckpointError,
@@ -255,6 +255,11 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--dropout", type=float, default=0.2)
+    p.add_argument(
+        "--config",
+        default="{}",
+        help="pretrain: model fields to change from Config(), as JSON, e.g. '{\"n_layers\": 4}'",
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument(
         "--grad-accum",
@@ -264,12 +269,17 @@ def main() -> None:
     )
     p.add_argument("--resume", action="store_true", help=f"continue from out/{STATE_FILE}")
     args = p.parse_args()
+    if args.mode == "finetune" and args.config != "{}":
+        p.error("--config is for pretrain; finetune takes the model from --init")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     mx.random.seed(args.seed)  # model initialisation
     data = load_bytes(args.text, args.gutenberg)
     if args.mode == "pretrain":
-        config = Config(dropout=args.dropout)
+        try:
+            config = config_with(args.config, dropout=args.dropout)
+        except ValueError as err:
+            p.error(f"--config: {err}")
         model = Decoder(config)
         train_data, val = split(data, 0.1)
         evals = {"val": val}

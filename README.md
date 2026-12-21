@@ -326,6 +326,59 @@ at which any of the 8 continuations leaves the float32 one.)
   CPU kernels and are no faster. On Apple silicon, generation is usually limited by
   reading the weights from memory, which quantisation reduces.
 
+## Speculative decoding
+
+`speculative_generate` (in `decoder.speculative` and `decoder_mlx.speculative`) lets a
+small draft model propose k tokens, which the target model checks in one forward pass.
+With greedy decoding the output is the target's own, token for token. With sampling, a
+draft token x is kept with probability min(1, p(x)/q(x)) and a rejected one is replaced by
+a sample from max(0, p − q), normalised, so every token still follows the target's
+distribution exactly (Leviathan et al., 2023; Chen et al., 2023). The tests check both:
+greedy output against plain decoding, and the frequencies of whole sampled sequences from
+a tiny model against their exact probabilities. MLX gives PyTorch's tokens and statistics.
+
+```python
+from decoder.speculative import speculative_generate
+
+tokens, stats = speculative_generate(
+    target, draft, prompt, max_new_tokens=200, draft_tokens=2, temperature=0.8, generator=gen
+)
+print(stats.acceptance_rate, stats.tokens_per_round)
+```
+
+`scripts/speculative_decoding.py` measures it with the 9.5M model above as the target and
+two drafts trained on the same text for 1,000 steps with `--config`: 0.8M parameters
+(2.155 bits/byte) and 0.1M (2.793). One sequence at a time, 8 validation prompts of 56
+bytes, 200 new bytes each, on the V100 and on 8 CPU threads (`--threads 8`).
+
+| draft | fraction of draft tokens accepted, greedy, k = 1 / 4 / 8 | at temperature 0.8 |
+|---|---|---|
+| 0.8M | 0.72 / 0.48 / 0.32 | 0.80 / 0.59 / 0.45 |
+| 0.1M | 0.58 / 0.32 / 0.19 | 0.61 / 0.36 / 0.22 |
+
+| draft | device | one step, target / draft | speed-up, greedy, k = 1 / 2 / 4 / 8 | at temperature 0.8 |
+|---|---|---|---|---|
+| 0.8M | V100 | 4.6 / 3.1 ms | 1.00 / 0.94 / 0.78 / 0.56 | 1.02 / 1.00 / 0.89 / 0.70 |
+| 0.8M | CPU | 3.6 / 1.9 ms | 0.95 / 0.95 / 0.87 / 0.67 | 0.96 / 0.99 / 0.94 / 0.74 |
+| 0.1M | V100 | 6.2 / 2.3 ms | 1.11 / 1.07 / 0.88 / 0.63 | 1.05 / 1.02 / 0.91 / 0.66 |
+| 0.1M | CPU | 3.7 / 1.0 ms | 1.11 / 1.13 / 1.01 / 0.78 | 1.09 / 1.13 / 1.02 / 0.68 |
+
+(The temperature 0.8 acceptance is from the V100; the CPU draws different random numbers
+and agrees to within 0.06. Speed-ups compare runs made one after the other; the target's
+step took 4.6 and 6.2 ms in the two V100 runs, hours apart.)
+
+- **Most draft tokens are right**, more of them when sampling, and more for the better draft:
+  with k = 8 and the 0.8M draft, each target pass yields 3.5 tokens, greedily.
+- **It is barely faster, because the draft is barely cheaper.** A round costs k draft
+  steps and one target pass. At this size a step costs nearly the same whatever the model:
+  on the GPU it is launch overhead, and on the CPU a model 12× smaller is less than twice
+  as fast. The 0.8M draft costs half to two thirds of a target step, and its accepted
+  tokens only pay for themselves. The 0.1M
+  draft costs a quarter of the target on the CPU and gains the most, 13% at k = 2; longer
+  drafts lose, as more and more of their tokens are rejected.
+- **Where it pays off** is where the target's step is many times the draft's: a target
+  large enough that each step is limited by reading its weights, with a draft far smaller.
+
 ## How MLX differs from PyTorch, and why it matters on unified memory
 
 - **One memory, no devices.** On Apple silicon, CPU and GPU share the same physical memory.
@@ -384,7 +437,18 @@ decoder-benchmark --out benchmark.json --markdown benchmark.md
 decoder-benchmark --out benchmark-cpu.json --markdown benchmark-cpu.md --torch-device cpu
 decoder-convert torch-to-mlx runs/pretrain/model.pt runs/pretrain/model.safetensors
 python scripts/mlx_quantization.py runs/pretrain/model.safetensors data/shakespeare.txt
+
+python -m decoder.train pretrain --text data/shakespeare.txt --out runs/draft-0.8m --steps 1000 \
+    --deterministic --config '{"d_model": 128, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2, "d_ff": 384}'
+python -m decoder.train pretrain --text data/shakespeare.txt --out runs/draft-0.1m --steps 1000 \
+    --deterministic --config '{"d_model": 64, "n_layers": 2, "n_heads": 2, "n_kv_heads": 1, "d_ff": 192}'
+python scripts/speculative_decoding.py runs/pretrain/model.pt runs/draft-0.8m/model.pt \
+    data/shakespeare.txt --device cuda > speculative-0.8m-cuda.json
+python scripts/speculative_decoding.py runs/pretrain/model.pt runs/draft-0.8m/model.pt \
+    data/shakespeare.txt --device cpu --threads 8 > speculative-0.8m-cpu.json
 ```
+
+(and the same two for `runs/draft-0.1m`).
 
 ## Licence
 
