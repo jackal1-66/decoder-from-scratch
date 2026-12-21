@@ -8,6 +8,8 @@ One sequence at a time (batch 1, the setting speculative decoding is for), on
 ``--new-tokens`` bytes. For each temperature, plain cached decoding with the target is the
 baseline; speculative decoding runs with each number of draft tokens k. Times are the
 median over the prompts of the median of ``--repeats`` runs, after one warm-up run.
+On a CPU, ``--threads`` fixes the number of threads: with models this small, more threads
+make a step slower rather than faster, and the timings follow the machine's other load.
 Greedy speculative output is checked to equal the baseline's, token for token.
 
 Prints JSON: per (temperature, k) the acceptance rate, tokens per target pass, time and
@@ -82,8 +84,11 @@ def main() -> None:
     p.add_argument("--draft-tokens", type=int, nargs="+", default=[1, 2, 3, 4, 6, 8])
     p.add_argument("--temperatures", type=float, nargs="+", default=[0.0, 0.8])
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--threads", type=int, help="CPU threads (default: PyTorch's choice)")
     args = p.parse_args()
     device = args.device
+    if args.threads is not None:
+        torch.set_num_threads(args.threads)
 
     target, draft = load(args.target, device), load(args.draft, device)
     val = split(load_bytes(args.text), 0.1)[1]
@@ -137,6 +142,7 @@ def main() -> None:
         "draft_parameters": draft.num_parameters(),
         "device": torch.cuda.get_device_name() if device == "cuda" else "cpu",
         "torch": torch.__version__,
+        "threads": torch.get_num_threads(),
         "settings": {k: v for k, v in vars(args).items() if k not in ("target", "draft", "text")},
         "step_seconds": {
             "target": step_seconds(target, prompts[0], device, args.repeats),
