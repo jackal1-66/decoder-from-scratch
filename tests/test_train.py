@@ -10,6 +10,7 @@ import decoder.train as train_module
 from decoder.config import config_with
 from decoder.lora import apply_lora
 from decoder.model import Config, Decoder
+from decoder.tokenizer import Tokenizer
 from decoder.train import TrainConfig, eval_batches, load_bytes, lr_at, split, train
 
 
@@ -186,7 +187,7 @@ def test_training_options_reach_the_train_config(
     configs: list[TrainConfig] = []
 
     def record(model: Decoder, data: object, evals: object, cfg: TrainConfig, out: Path,
-               *args: object) -> dict[str, float]:  # fmt: skip
+               *args: object, **kwargs: object) -> dict[str, float]:  # fmt: skip
         configs.append(cfg)
         out.mkdir(parents=True)
         return {}
@@ -206,3 +207,69 @@ def test_load_bytes_gives_the_utf8_bytes(tmp_path: Path) -> None:
     path = tmp_path / "text.txt"
     path.write_text("Ünïcödé text\n", encoding="utf-8")
     assert load_bytes(path).tolist() == list("Ünïcödé text\n".encode())
+
+
+def test_bits_per_byte_count_the_bytes_of_each_target_token() -> None:
+    torch.manual_seed(0)
+    config = Config(vocab_size=20, d_model=32, n_layers=1, n_heads=2, n_kv_heads=1, d_ff=64,
+                    max_seq_len=8)  # fmt: skip
+    model = Decoder(config)
+    data = torch.randint(0, 20, (100,))
+    per_token = train_module.evaluate(model, data, 8, "cpu")
+    ones = train_module.evaluate(
+        model, data, 8, "cpu", token_bytes=torch.ones(20, dtype=torch.long)
+    )
+    assert ones == per_token
+    lengths = torch.arange(20) % 3 + 1  # tokens of 1, 2 or 3 bytes
+    targets = torch.cat([y.flatten() for _, y in eval_batches(data, 8)])
+    per_byte = train_module.evaluate(model, data, 8, "cpu", token_bytes=lengths)
+    assert per_byte == pytest.approx(per_token * len(targets) / int(lengths[targets].sum()))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_bits_per_byte_on_the_gpu() -> None:
+    torch.manual_seed(0)
+    config = Config(vocab_size=20, d_model=32, n_layers=1, n_heads=2, n_kv_heads=1, d_ff=64,
+                    max_seq_len=8)  # fmt: skip
+    model = Decoder(config)
+    data = torch.randint(0, 20, (100,))
+    lengths = torch.arange(20) % 3 + 1
+    on_cpu = train_module.evaluate(model, data, 8, "cpu", token_bytes=lengths)
+    on_gpu = train_module.evaluate(model.cuda(), data, 8, "cuda", token_bytes=lengths)
+    assert on_gpu == pytest.approx(on_cpu, rel=1e-2)  # float16 autocast on the GPU
+
+
+def test_pretrain_with_a_tokenizer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = ("The quick brown fox jumps over the lazy dog. " * 40 + "Zebras graze. " * 40).encode()
+    text = tmp_path / "text.txt"
+    text.write_bytes(raw)
+    tokenizer = Tokenizer.train(raw[: int(len(raw) * 0.9)], 300)
+    tokenizer.save(tmp_path / "bpe.json")
+    seen: dict[str, object] = {}
+
+    def record(model: Decoder, data: torch.Tensor, evals: dict[str, torch.Tensor],
+               cfg: TrainConfig, out: Path, **kwargs: object) -> dict[str, float]:  # fmt: skip
+        seen.update(model=model, data=data, evals=evals, **kwargs)
+        out.mkdir(parents=True)
+        return {"val": 1.0}
+
+    monkeypatch.setattr(train_module, "train", record)
+    argv = ["decoder.train", "pretrain", "--text", str(text), "--out", str(tmp_path / "run"),
+            "--tokenizer", str(tmp_path / "bpe.json"), "--config", '{"max_seq_len": 16}',
+            "--eval-windows", "3"]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    train_module.main()
+    cut = int(len(raw) * 0.9)
+    model, data, evals = seen["model"], seen["data"], seen["evals"]
+    assert isinstance(model, Decoder) and model.config.vocab_size == tokenizer.vocab_size
+    assert isinstance(data, torch.Tensor) and isinstance(evals, dict)
+    assert tokenizer.decode(data.tolist()) == raw[:cut]
+    assert tokenizer.decode(evals["val"].tolist()) == raw[cut : cut + 3 * 16]
+    assert seen["token_bytes"].tolist() == [len(t) for t in tokenizer.vocab]  # type: ignore[attr-defined]
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert summary["train_bytes"] == cut
+    assert summary["tokenizer"]["vocab_size"] == tokenizer.vocab_size
+    assert Tokenizer.load(tmp_path / "run" / "tokenizer.json").merges == tokenizer.merges
+    monkeypatch.setattr(sys, "argv", [*argv[:-4], "--config", '{"vocab_size": 512}'])
+    with pytest.raises(SystemExit):  # the vocabulary comes from the tokenizer
+        train_module.main()

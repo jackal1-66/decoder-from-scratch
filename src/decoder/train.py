@@ -31,6 +31,7 @@ from torch.amp.grad_scaler import GradScaler
 from decoder.config import config_with
 from decoder.lora import apply_lora
 from decoder.model import Config, Decoder
+from decoder.tokenizer import Tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +40,22 @@ GUTENBERG_END = "*** END OF THE PROJECT GUTENBERG EBOOK"
 
 
 def load_bytes(path: Path, gutenberg: bool = False) -> Tensor:
+    # frombuffer instead of a list of ints: 2 s rather than 12 s for 100 MB.
+    return torch.frombuffer(bytearray(read_text_bytes(path, gutenberg)), dtype=torch.uint8).long()
+
+
+def read_text_bytes(path: Path, gutenberg: bool = False) -> bytes:
+    """The UTF-8 bytes of a text file (newlines normalised to \\n)."""
     text = path.read_text(encoding="utf-8")
     if gutenberg:
         # Keep only the book: drop Project Gutenberg's licence header and footer.
         text = text.split(GUTENBERG_START, 1)[1].split("\n", 1)[1]
         text = text.split(GUTENBERG_END, 1)[0]
-    # frombuffer instead of a list of ints: 2 s rather than 12 s for 100 MB.
-    return torch.frombuffer(bytearray(text.encode("utf-8")), dtype=torch.uint8).long()
+    return text.encode("utf-8")
+
+
+def encode(tokenizer: Tokenizer, data: bytes) -> Tensor:
+    return torch.frombuffer(bytearray(tokenizer.encode(data).tobytes()), dtype=torch.int32).long()
 
 
 def split(data: Tensor, held_out: float) -> tuple[Tensor, Tensor]:
@@ -77,10 +87,22 @@ def eval_batches(
 
 @torch.no_grad()
 def evaluate(
-    model: Decoder, data: Tensor, seq_len: int, device: str, max_windows: int = 200
+    model: Decoder,
+    data: Tensor,
+    seq_len: int,
+    device: str,
+    max_windows: int = 200,
+    token_bytes: Tensor | None = None,
 ) -> float:
-    """Bits per byte over non-overlapping windows of held-out data (deterministic)."""
+    """Bits per byte over non-overlapping windows of held-out data (deterministic).
+
+    ``token_bytes`` (V,): the length in bytes of each token, for a tokenizer other than
+    bytes. The loss summed over the targets is divided by the bytes they cover, so models
+    with different tokenizers are compared on the same scale.
+    """
     model.eval()
+    if token_bytes is not None:
+        token_bytes = token_bytes.to(device)
     total, count = 0.0, 0
     for x, y in eval_batches(data, seq_len, max_windows):
         x, y = x.to(device), y.to(device)
@@ -89,7 +111,7 @@ def evaluate(
         total += F.cross_entropy(
             logits.float().reshape(-1, logits.shape[-1]), y.reshape(-1), reduction="sum"
         ).item()
-        count += y.numel()
+        count += y.numel() if token_bytes is None else int(token_bytes[y].sum())
     model.train()
     return total / count / math.log(2)
 
@@ -136,8 +158,10 @@ def train(
     cfg: TrainConfig,
     out: Path,
     device: str = "cuda",
+    token_bytes: Tensor | None = None,
 ) -> dict[str, float]:
-    """Train the parameters that require grad; log to out/log.jsonl; return final evals."""
+    """Train the parameters that require grad; log to out/log.jsonl; return final evals
+    (bits per byte; ``token_bytes`` as in ``evaluate``)."""
     torch.manual_seed(cfg.seed)
     gen = torch.Generator().manual_seed(cfg.seed)
     model.to(device).train()
@@ -162,7 +186,9 @@ def train(
                 record: dict[str, float] = {"step": step, "seconds": time.perf_counter() - t0}
                 record.update(
                     {
-                        f"{name}_bpb": evaluate(model, data, seq_len, device, cfg.eval_windows)
+                        f"{name}_bpb": evaluate(
+                            model, data, seq_len, device, cfg.eval_windows, token_bytes
+                        )
                         for name, data in evals.items()
                     }
                 )
@@ -191,7 +217,7 @@ def train(
             scaler.step(optimizer)
             scaler.update()
     final = {
-        name: evaluate(model, data, seq_len, device, cfg.eval_windows)
+        name: evaluate(model, data, seq_len, device, cfg.eval_windows, token_bytes)
         for name, data in evals.items()
     }
     return final
@@ -232,13 +258,18 @@ def main() -> None:
         help=f"micro-batches per batch (must divide {TrainConfig.batch_size})",
     )
     p.add_argument(
+        "--tokenizer",
+        type=Path,
+        help="pretrain: a BPE tokenizer (python -m decoder.tokenizer train); default: bytes",
+    )
+    p.add_argument(
         "--deterministic",
         action="store_true",
         help="deterministic CUDA kernels: the same seed gives the same weights, bit for bit",
     )
     args = p.parse_args()
-    if args.mode == "finetune" and args.config != "{}":
-        p.error("--config is for pretrain; finetune takes the model from --init")
+    if args.mode == "finetune" and (args.config != "{}" or args.tokenizer):
+        p.error("--config and --tokenizer are for pretrain; finetune takes the model from --init")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.deterministic:
         # Some CUDA backward kernels accumulate with atomics in whatever order threads
@@ -249,13 +280,26 @@ def main() -> None:
 
     torch.manual_seed(args.seed)  # model and LoRA initialisation; train() reseeds the batches
     data = load_bytes(args.text, args.gutenberg)
+    tokenizer, token_bytes = None, None
     if args.mode == "pretrain":
+        fixed: dict[str, float] = {"dropout": args.dropout}
+        if args.tokenizer:
+            tokenizer = Tokenizer.load(args.tokenizer)
+            fixed["vocab_size"] = tokenizer.vocab_size
         try:
-            config = config_with(args.config, dropout=args.dropout)
+            config = config_with(args.config, **fixed)
         except ValueError as err:
             p.error(f"--config: {err}")
         model = Decoder(config)
         train_data, val = split(data, 0.1)
+        if tokenizer:
+            # The held-out bytes the byte-level model scores: eval_windows windows of
+            # max_seq_len bytes, encoded (into fewer tokens).
+            raw = read_text_bytes(args.text, args.gutenberg)
+            cut = len(train_data)  # where split() cut the bytes
+            train_data = encode(tokenizer, raw[:cut])
+            val = encode(tokenizer, raw[cut : cut + args.eval_windows * config.max_seq_len])
+            token_bytes = torch.tensor([len(piece) for piece in tokenizer.vocab])
         evals = {"val": val}
     else:
         checkpoint = torch.load(args.init, map_location="cpu")
@@ -284,17 +328,24 @@ def main() -> None:
     except ValueError as err:
         p.error(str(err))
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    final = train(model, train_data, evals, cfg, args.out)
+    train_bytes = len(train_data) if token_bytes is None else int(token_bytes[train_data].sum())
+    final = train(model, train_data, evals, cfg, args.out, token_bytes=token_bytes)
     summary = {
         "mode": args.mode, "text": str(args.text), "lora_rank": args.lora_rank,
         "model_config": asdict(config), "train_config": asdict(cfg),
         "parameters": model.num_parameters(), "trainable_parameters": trainable,
-        "train_bytes": len(train_data), "deterministic": args.deterministic,
-        "final_bpb": final,
+        "train_bytes": train_bytes,
+        "tokenizer": None if tokenizer is None else {
+            "path": str(args.tokenizer), "vocab_size": tokenizer.vocab_size,
+            "train_tokens": len(train_data),
+        },
+        "deterministic": args.deterministic, "final_bpb": final,
     }  # fmt: skip
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if args.mode == "pretrain":
         torch.save({"config": asdict(config), "model": model.state_dict()}, args.out / "model.pt")
+        if tokenizer:
+            tokenizer.save(args.out / "tokenizer.json")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,13 @@ All notable changes to this project are documented here. The format follows
 - `--warmup-steps`, `--eval-every` and `--eval-windows` in both trainers.
 - `scripts/scaling_study.py`: trains five sizes from 0.1M to 9.5M parameters at 20 tokens
   per parameter and fits held-out bits per byte to E + A / N^α.
+- `decoder.tokenizer`: byte-level byte-pair encoding trained from scratch (GPT-2-style
+  word splitting, deterministic ties), with `python -m decoder.tokenizer train`.
+- `python -m decoder.train pretrain --tokenizer bpe.json` (PyTorch trainer): trains on
+  token ids and still reports bits per byte, dividing the summed loss by the bytes the
+  target tokens cover, on the same held-out bytes as a byte-level model.
+- `scripts/tokenizer_experiment.py`: the same model and number of steps with bytes and
+  with BPE vocabularies of 512 to 4,096 tokens.
 
 ### Changed
 

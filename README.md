@@ -411,6 +411,49 @@ bits/byte = 1.24 + 1710 · N^−0.55, with an rms error of 0.030.
 - **The largest model sees the training text 1.9 times**, the others less than once; no
   model overfit: every run ended within 0.002 bits/byte of its best evaluation.
 
+## Tokenisation
+
+`decoder.tokenizer` is byte-level BPE written from scratch: text is split into words with
+a GPT-2-style pattern, and the most frequent adjacent pair is merged until the vocabulary
+is full (incremental pair counts and a heap, fast enough for enwik8's 90 MB; the tests
+check the merges against a slow reference). Encoding applies the
+merges in the order they were learned; decoding is exact for any bytes.
+
+```bash
+python -m decoder.tokenizer train --text data/enwik8 --vocab-size 4096 --out bpe-4096.json
+python -m decoder.train pretrain --text data/enwik8 --out runs/bpe --tokenizer bpe-4096.json
+```
+
+The tokenizer trains on the training part of the text only. `decoder.train --tokenizer`
+still reports bits per *byte*, the summed loss over the bytes its target tokens cover, on
+the same held-out text, so models with different vocabularies compare directly.
+
+`scripts/tokenizer_experiment.py` trains the 3.8M model of the scaling study for the same
+4,584 steps of 64 × 256 tokens, with bytes and with BPE vocabularies of 512 to 4,096.
+
+| vocabulary | parameters | bytes per token | context in bytes | text seen (epochs) | bits/byte |
+|---:|---:|---:|---:|---:|---:|
+| bytes | 3,754,752 | 1.00 | 256 | 75M (0.83) | 1.673 |
+| 512 | 3,820,288 | 1.84 | 470 | 138M (1.53) | 1.530 |
+| 1,024 | 3,951,360 | 2.23 | 570 | 167M (1.86) | 1.491 |
+| 2,048 | 4,213,504 | 2.57 | 657 | 193M (2.14) | 1.470 |
+| 4,096 | 4,737,792 | 2.89 | 741 | 217M (2.42) | 1.438 |
+
+(The byte row is the scaling study's 3.8M run, to the last digit.)
+
+- **Every vocabulary beats bytes, and larger ones more**, though with diminishing returns:
+  the first 256 merges bring 0.14 bits/byte, and doubling from 2,048 to 4,096 tokens
+  0.03. The longest tokens are ` which` at 512 and ` International` at 4,096.
+- **Most of the gain is more text per step.** The same windows hold 2.9 times as many bytes
+  at 4,096 tokens, so the model sees more text and a longer context for nearly the same
+  cost per step: the larger output layer makes a step 13% slower (201 s against 178 s for
+  the whole run). The 2,048-token model sees as much text as the 9.5M byte model of the
+  scaling study (193M against 191M bytes) and nearly matches it (1.470 against 1.467) with
+  6.5 times less compute (6 · non-embedding parameters · tokens).
+- **The comparison is at equal steps, not equal parameters**: the embedding grows with the
+  vocabulary, by a million parameters at 4,096. They are the token lookup and, tied to it, the output
+  layer; the transformer in between is the same.
+
 ## How MLX differs from PyTorch, and why it matters on unified memory
 
 - **One memory, no devices.** On Apple silicon, CPU and GPU share the same physical memory.
@@ -488,6 +531,8 @@ python scripts/speculative_decoding.py runs/pretrain/model.pt runs/draft-0.8m/mo
 ```bash
 python scripts/scaling_study.py run data/enwik8 runs/scaling
 python scripts/scaling_study.py fit runs/scaling > scaling.json
+python scripts/tokenizer_experiment.py run data/enwik8 runs/tokenizers
+python scripts/tokenizer_experiment.py report runs/tokenizers > tokenizers.json
 ```
 
 ## Licence
