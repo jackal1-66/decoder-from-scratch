@@ -29,7 +29,7 @@ All notable changes to this project are documented here. The format follows
   in `decoder.speculative` and `decoder_mlx.speculative`. A draft model proposes tokens and
   the target checks them in one pass; greedy output equals the target's, and sampling
   keeps the target's distribution exactly. `scripts/speculative_decoding.py` measures the
-  acceptance rate and speed-up with trained models.
+  acceptance rate and speed-up with trained models (`--threads` fixes the CPU threads).
 
 ### Changed
 
